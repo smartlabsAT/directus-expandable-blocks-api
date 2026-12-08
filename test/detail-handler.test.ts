@@ -384,7 +384,10 @@ describe('DetailHandler', () => {
             const item = itemOf(result, 1);
 
             expect(knex.queries.find((query) => query.table === 'directus_users')!.columns).toEqual(['favorite_text']);
-            expect(knex.queries.find((query) => query.table === 'block_text_owners')!.columns).toEqual(['block_text_id', 'directus_users_id']);
+            // No key of a system row is ever loaded: the orphan check (parent key set) is part of the query
+            const ownersQuery = knex.queries.find((query) => query.table === 'block_text_owners')!;
+            expect(ownersQuery.columns).toEqual(['block_text_id']);
+            expect(ownersQuery.whereNotNull).toEqual(['directus_users_id']);
             expect(items.calls.map((call) => call.collection)).not.toContain('directus_users');
             expect(items.calls.map((call) => call.collection)).not.toContain('block_text_owners');
             expect(item.usage_summary).toMatchObject({ total_count: 6, restricted_count: 2 });

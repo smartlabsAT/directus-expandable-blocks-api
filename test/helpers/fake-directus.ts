@@ -69,6 +69,7 @@ export interface RecordedQuery {
     columns: string[];
     where: Array<[string, unknown]>;
     whereIn: Array<[string, unknown[]]>;
+    whereNotNull: string[];
 }
 
 /**
@@ -83,7 +84,7 @@ export function createFakeKnex(
 ) {
     const queries: RecordedQuery[] = [];
     const select = vi.fn((columns: string[]) => {
-        const query: RecordedQuery = { table: '', columns: [...columns], where: [], whereIn: [] };
+        const query: RecordedQuery = { table: '', columns: [...columns], where: [], whereIn: [], whereNotNull: [] };
         queries.push(query);
         const builder = {
             from(table: string) {
@@ -98,6 +99,10 @@ export function createFakeKnex(
                 query.whereIn.push([column, [...values]]);
                 return builder;
             },
+            whereNotNull(column: string) {
+                query.whereNotNull.push(column);
+                return builder;
+            },
             then<T>(resolve: (rows: Row[]) => T, reject: (error: unknown) => T) {
                 if (failingTables.includes(query.table) || failsWhen(query)) {
                     return Promise.reject(new Error(`relation "${query.table}" is broken`)).then(resolve, reject);
@@ -105,6 +110,7 @@ export function createFakeKnex(
                 const rows = (tables[query.table] ?? [])
                     .filter((row) => query.where.every(([column, value]) => row[column] === value))
                     .filter((row) => query.whereIn.every(([column, values]) => values.includes(row[column])))
+                    .filter((row) => query.whereNotNull.every((column) => row[column] !== null && row[column] !== undefined))
                     .map((row) => Object.fromEntries(query.columns.map((column) => [column, row[column]])));
                 return Promise.resolve(rows).then(resolve, reject);
             }

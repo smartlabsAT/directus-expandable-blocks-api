@@ -22,6 +22,15 @@ describe('errorHandler', () => {
         );
     });
 
+    it('answers a status outside 400-599 as a server error', () => {
+        for (const status of [0, 302, 600]) {
+            const error = Object.assign(new Error('internal detail'), { status });
+            const { response, body } = run(error);
+            expect(response.status).toHaveBeenCalledWith(500);
+            expect(body).toEqual({ error: { message: 'An unexpected error occurred', status: 500 } });
+        }
+    });
+
     it('keeps the message of a client error', () => {
         const error = Object.assign(new Error("You don't have permission to access this."), { status: 403 });
         const { response, body } = run(error);

@@ -17,7 +17,8 @@
  *
  * System collections are never described: a usage through a relation whose collection (the referencing or
  * junction collection) or parent collection is a `directus_*` collection is only counted (`countOnly`) - its
- * rows (sessions, shares, ...) can carry secrets as keys. A system collection itself is never searched.
+ * rows (sessions, shares, ...) can carry secrets as keys. The usage of a system collection itself is never
+ * searched (it cannot be requested).
  *
  * Mirrors the relation model of expandable-blocks 1.4.0 (src/services/usage-relations.ts).
  */
@@ -66,8 +67,8 @@ export interface UsageReference {
     /** Where its rows are shown */
     parent: UsageParent;
     /**
-     * A usage through a system collection: its rows are only counted (keys of the item, never a row's own key or
-     * any value) and always shown as restricted
+     * A usage through a system collection: its rows are only counted, from the item's key alone (never a row's own
+     * key, its parent's key or any value), and always shown as restricted
      */
     countOnly: boolean;
 }

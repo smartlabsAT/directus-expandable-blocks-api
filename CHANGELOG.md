@@ -18,7 +18,8 @@ details, `POST /:collection/detail` are called).
 - **System collections**: they cannot be requested - `/detail` refuses `directus_*` collections (403) - and the
   usage search never describes rows of system collections: a usage through a relation whose referencing, junction
   or parent collection is a system collection (e.g. a custom M2O on `directus_users`) is only counted, from the
-  item's key alone, and listed as restricted (their rows, e.g. sessions, can carry secrets as keys). Reading the
+  item's key alone - no key of a system row or its parent is loaded - and listed as restricted (their rows, e.g.
+  sessions, can carry secrets as keys). Reading the
   requested items follows Directus permissions like `/items`: their relational fields may return keys of system
   items the role can read
 - **Anonymized usages**: a usage is only described when the user can read - through ItemsService with the request

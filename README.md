@@ -127,7 +127,7 @@ The places where an item of a collection is used are read from the Directus sche
 - **M2M fields**: rows of a junction pointing at the collection; the parent is found through the junction's other relation
 - **M2O fields**: items of another collection referencing the item, including M2O fields shown as O2M on the collection (their items are cleared or deleted with it)
 
-Fields of the collection itself (its own M2A, M2M, translations or tags fields) are not counted. A usage through a system collection (`directus_*` as referencing, junction or parent collection, e.g. a custom M2O on `directus_users`) is counted from the item's key alone and always listed as restricted.
+Fields of the collection itself (its own M2A, M2M, translations or tags fields) are not counted. A usage through a system collection (`directus_*` as referencing, junction or parent collection, e.g. a custom M2O on `directus_users`) is counted from the item's key alone - no key of a system row is loaded - and always listed as restricted.
 
 Each usage location the user can read includes:
 - `collection` / `id`: the parent item that uses the item (its primary key, whatever its name and type)
@@ -148,7 +148,7 @@ The usage is counted with the database connection, so all stored relations are c
 ## Security
 
 - **Signed-in users only**: every route except `GET /health` answers 403 to a request without a user. Directus gives a request without token the public role (`user: null`) - that is refused as well.
-- **System collections**: they cannot be requested (`/detail` answers 403 for `directus_*`), and the usage search never describes rows of system collections - their rows (e.g. sessions) can carry secrets as keys. A usage through a system collection is only counted, from the item's key alone, and listed as restricted. Reading the requested items follows Directus permissions like `/items`: their relational fields may return keys of system items the role can read.
+- **System collections**: they cannot be requested (`/detail` answers 403 for `directus_*`), and the usage search never describes rows of system collections - their rows (e.g. sessions) can carry secrets as keys. A usage through a system collection is only counted, from the item's key alone (neither the system row's key nor its parent's key is loaded), and listed as restricted. Reading the requested items follows Directus permissions like `/items`: their relational fields may return keys of system items the role can read.
 - **Every detail checked with the user's permissions**: the items are read through Directus' ItemsService with the request's accountability. A usage is only described when the user can read, the same way, the row that holds the item's key including the fields that hold it (the junction row with its item and parent fields, or the referencing item with its M2O field) and - for a junction - the parent item with the alias field that shows the item. Otherwise it is anonymized to `{ "restricted": true, "title": "Restricted usage" }` and listed after all visible entries; a failing check anonymizes as well. Sort, title, status and path are each read in a selection of their own. Admins see every usage except those through system collections.
 - **No internals in server errors**: a 5xx answer carries only `An unexpected error occurred`; the error itself (its message can hold SQL and bindings) is logged with its context. Client errors (4xx) keep their message.
 

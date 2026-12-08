@@ -12,7 +12,10 @@ export const MAX_KEYS_PER_QUERY = 500;
 /** Most ids one detail request may carry */
 export const MAX_IDS_PER_REQUEST = 1000;
 
-/** A Directus system collection: never requested through the companion and never searched for usage */
+/**
+ * A Directus system collection: never requested through the companion; a usage through it is only counted, from
+ * the item's key alone, and never described
+ */
 export function isSystemCollection(collection: string): boolean {
     return collection.startsWith(SYSTEM_COLLECTION_PREFIX);
 }

@@ -2,7 +2,8 @@
  * Finds where items are used: reads the rows of every usage reference of their collection (see
  * usage-references.ts) straight from the database, in chunks of keys, so the count is complete whatever the
  * user may read. What the user may see of each usage is decided afterwards (usage-visibility.ts); a usage
- * through a system collection is only counted (`hidden`), from the item's key alone.
+ * through a system collection is only counted (`hidden`), from the item's key alone - no key of a system row
+ * (its own key or its parent's) is ever loaded.
  *
  * Fail closed: a query that fails, or a relation that can reference the collection but cannot be read (its
  * collection is missing in the schema), marks the result as failed - the usage is then incomplete and must never
@@ -53,11 +54,15 @@ function reportUnresolved(schema: UsageSchema, relation: UsageRelation, logger?:
 
 /**
  * Columns a reference needs from its rows - only keys: every value shown is read with the user's permissions.
- * A count-only reference (system collection) does not even read the row's own key.
+ * A count-only reference (system collection) reads the item's key (and collection) only: neither the row's own
+ * key nor its parent's key (e.g. a user id) is loaded.
  */
 function usageColumns(reference: UsageReference): string[] {
+    if (reference.countOnly) {
+        return [reference.itemField, ...(reference.collectionField ? [reference.collectionField] : [])];
+    }
     return [...new Set([
-        ...(reference.countOnly ? [] : [reference.primaryKeyField]),
+        reference.primaryKeyField,
         reference.itemField,
         ...(reference.collectionField ? [reference.collectionField] : []),
         ...(reference.parent.keyField ? [reference.parent.keyField] : [])
@@ -66,11 +71,13 @@ function usageColumns(reference: UsageReference): string[] {
 
 /**
  * The rows of a reference that hold one of the keys. An a2o stores the item's collection next to its key, and
- * the key as a string; any other relation stores the key with the type of the primary key.
+ * the key as a string; any other relation stores the key with the type of the primary key. For a count-only
+ * reference, orphaned junction rows (no parent) are left out by the query, as its parent key is not loaded.
  */
 async function readRows(database: Knex, reference: UsageReference, collection: string, keys: readonly PrimaryKey[]): Promise<Row[]> {
     const query = database.select(usageColumns(reference)).from(reference.collection).whereIn(reference.itemField, [...keys]);
     if (reference.collectionField) query.where(reference.collectionField, collection);
+    if (reference.countOnly && reference.parent.keyField) query.whereNotNull(reference.parent.keyField);
     return await query;
 }
 
@@ -83,12 +90,10 @@ function usageOf(reference: UsageReference, row: Row): FoundUsage | null {
     return { reference, itemKey: String(itemKey), rowKey, parentKey };
 }
 
-/** The item a row of a count-only reference uses; null for a row without item or parent */
+/** The item a row of a count-only reference uses; null for a row without item (orphans are left out by readRows) */
 function hiddenItemOf(reference: UsageReference, row: Row): string | null {
     const itemKey = row[reference.itemField];
-    if (!hasKey(itemKey)) return null;
-    if (reference.parent.keyField && !hasKey(row[reference.parent.keyField])) return null;
-    return String(itemKey);
+    return hasKey(itemKey) ? String(itemKey) : null;
 }
 
 /** Every row that uses one of the items of a collection with the given keys */
