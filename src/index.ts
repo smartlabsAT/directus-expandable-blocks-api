@@ -5,7 +5,9 @@ import { errorHandler } from './middleware/error-handler';
 import { securityHeaders, corsMiddleware } from './middleware/security-headers';
 import { rateLimitMiddleware } from './middleware/rate-limit';
 
-export default defineEndpoint({
+// Explicit type: the inferred type points into the SDK's own copy of @directus/types, which a
+// declaration cannot name (TS2883)
+const endpoint: ReturnType<typeof defineEndpoint> = defineEndpoint({
     id: 'expandable-blocks-api',
     handler: (router: any, context: any) => {
         const serviceFactory = new ServiceFactory(context);
@@ -33,3 +35,5 @@ export default defineEndpoint({
         router.use(errorHandler(context));
     }
 });
+
+export default endpoint;

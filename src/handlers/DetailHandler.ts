@@ -14,7 +14,8 @@ export class DetailHandler {
     constructor(private serviceFactory: ServiceFactory, private logger: any) {}
     
     async handle(req: DirectusRequest, res: DirectusResponse): Promise<void> {
-        const { collection } = req.params;
+        // Express 5 types a route parameter as string | string[]; this route has a single :collection segment
+        const collection = typeof req.params.collection === 'string' ? req.params.collection : undefined;
         const { ids, fields } = req.body;
         
         if (!ids || !Array.isArray(ids)) {
