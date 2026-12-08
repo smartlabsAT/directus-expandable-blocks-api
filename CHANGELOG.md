@@ -15,15 +15,23 @@ details, `POST /:collection/detail` are called).
 - **Signed-in users only**: every route except `GET /health` answers 403 to a request without a user. Directus
   gives a request without token the public role (`user: null`); it is refused as well. Before, anyone could read
   any item of any collection through `/detail` with full database access
-- **No system collections**: `/detail` refuses `directus_*` collections (403), and the usage search never follows
-  a relation whose referencing, junction or parent collection is a system collection (their rows, e.g. sessions,
-  can carry secrets as keys)
+- **System collections**: they cannot be requested - `/detail` refuses `directus_*` collections (403) - and the
+  usage search never describes rows of system collections: a usage through a relation whose referencing, junction
+  or parent collection is a system collection (e.g. a custom M2O on `directus_users`) is only counted, from the
+  item's key alone, and listed as restricted (their rows, e.g. sessions, can carry secrets as keys). Reading the
+  requested items follows Directus permissions like `/items`: their relational fields may return keys of system
+  items the role can read
 - **Anonymized usages**: a usage is only described when the user can read - through ItemsService with the request
   accountability - the row that holds the item's key including the fields that hold it (junction row with item
-  and parent fields, or the referencing item with its M2O field) and, for a junction, the parent item. Otherwise,
-  or when the check fails, it is listed as `{ "restricted": true, "title": "Restricted usage" }` - a fixed,
-  generic title, without collection, key, field or value - and counted in `usage_summary.total_count` and
-  `usage_summary.restricted_count`. Admins see every usage
+  and parent fields, or the referencing item with its M2O field) and, for a junction, the parent item with the
+  alias field that shows the item. Otherwise, or when the check fails, it is listed as
+  `{ "restricted": true, "title": "Restricted usage" }` - a fixed, generic title, without collection, key, field
+  or value - after all visible entries of the item (its position tells nothing), and counted in
+  `usage_summary.total_count` and `usage_summary.restricted_count`. Admins see every usage except those through
+  system collections
+- **No internals in server errors**: a 5xx answer carries only `An unexpected error occurred` (route errors and
+  `/detail`); the error, whose message can hold SQL and bindings, is logged with its context. Client errors (4xx)
+  keep their message
 - `GET /health` tells only status and version (the `description` member was removed)
 
 ### Changed
@@ -50,6 +58,8 @@ details, `POST /:collection/detail` are called).
   and marks only the collections it can reference as incomplete
 - Errors carrying a Directus status (e.g. 403) are answered with it; a collection missing in the schema is
   answered like a forbidden one (403)
+- `ids` must hold 1 to 1000 keys (400 otherwise, answered the same for every collection); duplicate ids are read
+  once
 - Logging through the Directus logger with structured context; per-request messages are debug level
 
 ### Added
