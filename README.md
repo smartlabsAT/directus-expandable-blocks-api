@@ -20,9 +20,9 @@ This extension focuses exclusively on relation/usage tracking - finding where co
 
 ## Key Features
 
-- **Usage Tracking**: Finds every place an item is used, read from the Directus schema - no configured table names
+- **Usage Tracking**: Finds where an item is used in the stored relations, read from the Directus schema - no configured table names (links that exist only in a saved content version are not found)
 - **Fail Closed**: A usage that cannot be checked completely is never reported as "not used"
-- **Permission Aware**: Items, titles and other values are read with the user's permissions
+- **Permission Aware**: Signed-in users only; items and every detail of a usage are read with the user's permissions
 - **Any Primary Key**: Integer, UUID or string keys (e.g. `slug`), including `0`
 - **Junction ID Support**: Returns junction row keys for proper relationship management
 - **Minimal Surface Area**: Only essential endpoints, reducing maintenance burden
@@ -47,14 +47,13 @@ cp -r dist /path/to/directus/extensions/expandable-blocks-api
 GET /expandable-blocks-api/health
 ```
 
-Returns the API status and version information.
+Returns the API status and version - nothing else. This is the only route that answers without a signed-in user.
 
 **Response:**
 ```json
 {
   "status": "ok",
-  "version": "0.4.0",
-  "description": "Expandable Blocks API - Relation/Usage Tracking"
+  "version": "0.4.0"
 }
 ```
 
@@ -64,6 +63,8 @@ POST /expandable-blocks-api/:collection/detail
 ```
 
 Load items with comprehensive usage information across the relations of the schema. This is the core functionality that native Directus API cannot provide.
+
+Requires a signed-in user (403 otherwise). System collections (`directus_*`) are refused with 403.
 
 **Request Body:**
 ```json
@@ -97,19 +98,15 @@ Load items with comprehensive usage information across the relations of the sche
           "junction_id": 101  // Critical for relationship management
         },
         {
-          "id": 12,
-          "collection": "pages",
-          "field": "blocks",
-          "edit_url": "/admin/content/pages/12",
-          "junction_id": 107,
-          "restricted": true  // The user cannot read this page: no title, status, path or sort
+          "restricted": true  // A usage the user cannot read: counted, nothing else shown
         }
       ],
       "usage_summary": {
         "total_count": 2,
-        "by_collection": { "pages": 2 },
+        "restricted_count": 1,
+        "by_collection": { "pages": 1 },
         "by_status": { "published": 1 },
-        "by_field": { "blocks": 2 }
+        "by_field": { "blocks": 1 }
       }
     }
   ],
@@ -129,36 +126,41 @@ The places where an item of a collection is used are read from the Directus sche
 - **M2M fields**: rows of a junction pointing at the collection; the parent is found through the junction's other relation
 - **M2O fields**: items of another collection referencing the item, including M2O fields shown as O2M on the collection (their items are cleared or deleted with it)
 
-Fields of the collection itself (its own M2A, M2M, translations or tags fields) are not counted.
+Fields of the collection itself (its own M2A, M2M, translations or tags fields) are not counted. Relations of system collections (`directus_*`, as referencing, junction or parent collection) are never searched.
 
-Each usage location includes:
+Each usage location the user can read includes:
 - `collection` / `id`: the parent item that uses the item (its primary key, whatever its name and type)
 - `field`: the parent's field that shows the item - the M2A/M2M alias field, or the M2O field
 - `junction_id`: the key of the junction row (M2A and M2M; critical for updates/deletes)
-- `sort`: the junction's sort value, when the relation has a sort field
-- `title`, `status`, `path`: the parent's title (`title`, `name`, `headline`, `label` or `heading`), its `status` value and `/` + its `slug` - only when the user can read them
+- `sort`: the junction's sort value, when the relation has a sort field and the user can read it
+- `title`, `status`, `path`: the parent's title (`title`, `name`, `headline`, `label` or `heading`), its `status` value and `/` + its `slug` - each only when the user can read it
 - `edit_url`: the admin app path of the parent item
-- `restricted: true`: the user cannot read the parent item; it is counted, but none of its values are shown
 
-`usage_summary.total_count` is the number of locations.
+A usage the user cannot read is listed as `{ "restricted": true }` - without collection, key, field or any value.
+
+`usage_summary.total_count` is the number of locations, restricted ones included; `usage_summary.restricted_count` the number of restricted ones.
 
 ### Fail closed
 
-The usage is counted with the database connection, so it is complete whatever the user may read. When a usage query fails, the item is never reported as "not used": its `usage_summary` carries `"can_delete": false` and `"error": true` together with the locations found so far, and the error is logged.
+The usage is counted with the database connection, so all stored relations are counted whatever the user may read. When a usage query fails, the item is never reported as "not used": its `usage_summary` carries `"can_delete": false` and `"error": true` together with the locations found so far, and the error is logged. A relation whose collection is missing in the schema (stale metadata) marks the collections it can reference the same way and is logged once per schema as a warning.
 
-### Permissions
+## Security
 
-The requested items are read through Directus' ItemsService with the request's accountability: only items the user can read are returned. Titles, status and paths of the parents are read the same way.
+- **Signed-in users only**: every route except `GET /health` answers 403 to a request without a user. Directus gives a request without token the public role (`user: null`) - that is refused as well.
+- **No system collections**: `/detail` refuses `directus_*` collections, and the usage search never follows a relation of a system collection (their rows, e.g. sessions, can carry secrets as keys).
+- **Every detail checked with the user's permissions**: the items are read through Directus' ItemsService with the request's accountability. A usage is only described when the user can read, the same way, the row that holds the item's key including the fields that hold it (the junction row with its item and parent fields, or the referencing item with its M2O field) and - for a junction - the parent item. Otherwise it is anonymized to `{ "restricted": true }`; a failing check anonymizes as well. Sort, title, status and path are each read in a selection of their own. Admins see every usage.
 
 ### Known limitations
 
-- Expandable Blocks up to 1.3.6 decide from the listed locations and do not read `can_delete` or `error`: when a usage query fails and nothing was found, they still show the item as unused. Expandable Blocks 1.4.0 checks usage natively and fails closed itself.
+- Expandable Blocks up to 1.3.6 compare only the parent's key with the current item: a usage in another collection with the same key counts as "on this page". They also ignore `can_delete` and `error`, so when a usage query fails and nothing was found they still show the item as unused, and they show a restricted usage as `undefined #undefined`. Upgrade to Expandable Blocks 1.4.0, which checks usage natively.
+- Links that exist only in a saved content version (not yet promoted) are not found.
+- On a database with case-insensitive collation, a usage whose stored key differs from the item's key only in case can be missed.
 - Parent titles come from the first of `title`, `name`, `headline`, `label` or `heading`; the collection's display template is not used.
 
 ## Performance
 
-- **Batch Loading**: One query per relation for all requested items
-- **One Read per Parent Collection**: Titles of all parents of a collection are read at once
+- **Batch Loading**: One usage query per relation for all requested items (per chunk of 500 keys)
+- **Chunked Reads**: Items, referencing rows and parents are read through ItemsService in chunks of 500 keys
 
 ## Requirements
 
@@ -192,14 +194,18 @@ src/
 ├── services/
 │   ├── usage-references.ts  # Relations that can hold an item's key (from the schema)
 │   ├── usage-locations.ts   # Usage queries, fail closed
-│   └── parent-details.ts    # Parent titles with the user's permissions
+│   ├── usage-visibility.ts  # Which usages the user may see
+│   ├── parent-details.ts    # Sort, title, status, path with the user's permissions
+│   └── item-reads.ts        # Chunked ItemsService reads
 ├── utils/
-│   └── errors.ts            # Forbidden error and status helpers
+│   ├── errors.ts            # Forbidden error and status helpers
+│   └── schema-helpers.ts    # Key, chunk and schema helpers
 ├── factories/
 │   └── ServiceFactory.ts    # Service instantiation
 ├── middleware/
 │   ├── error-handler.ts     # Error handling
 │   ├── rate-limit.ts        # Rate limiting
+│   ├── require-user.ts      # Signed-in users only (all routes but /health)
 │   └── security-headers.ts  # Security headers
 └── types/                   # TypeScript definitions
 ```

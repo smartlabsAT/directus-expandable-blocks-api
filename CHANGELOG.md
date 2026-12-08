@@ -11,6 +11,20 @@ Maintenance release for Directus 12 and for interfaces up to Expandable Blocks 1
 and do not need the companion for it - it is optional there (only `GET /health` and, as a shortcut for item
 details, `POST /:collection/detail` are called).
 
+### Security
+- **Signed-in users only**: every route except `GET /health` answers 403 to a request without a user. Directus
+  gives a request without token the public role (`user: null`); it is refused as well. Before, anyone could read
+  any item of any collection through `/detail` with full database access
+- **No system collections**: `/detail` refuses `directus_*` collections (403), and the usage search never follows
+  a relation whose referencing, junction or parent collection is a system collection (their rows, e.g. sessions,
+  can carry secrets as keys)
+- **Anonymized usages**: a usage is only described when the user can read - through ItemsService with the request
+  accountability - the row that holds the item's key including the fields that hold it (junction row with item
+  and parent fields, or the referencing item with its M2O field) and, for a junction, the parent item. Otherwise,
+  or when the check fails, it is listed as `{ "restricted": true }` without collection, key, field or value,
+  counted in `usage_summary.total_count` and `usage_summary.restricted_count`. Admins see every usage
+- `GET /health` tells only status and version (the `description` member was removed)
+
 ### Changed
 - **Directus 12**: `directus:extension.host` is now `^11.0.0 || ^12.0.0`
 - **Dependencies**: @directus/extensions-sdk 17.1.1 -> 18.1.2 and @directus/types 15.0.1 -> 16.2.0 (same as
@@ -27,16 +41,19 @@ details, `POST /:collection/detail` are called).
   primary key field, of any type (including `0` and strings) - the detail endpoint works for collections keyed
   by e.g. `slug`. The primary key is always part of the returned items
 - **Permissions**: the items are read through ItemsService with the request accountability (before: the
-  database connection with full access); parent titles, status and paths as well - a parent the user cannot
-  read has none of them (nor the junction's sort value) and is marked `restricted: true`. A request without
-  accountability is refused
+  database connection with full access). The junction's sort value and the parent's title, status and path are
+  read the same way, each in a selection of its own (a field the user may not read only costs that detail)
+- **Chunked reads**: usage queries and ItemsService reads take at most 500 keys each; a failed usage chunk fails
+  closed like a failed query
+- A relation whose collection is missing in the schema (stale metadata) is logged once per schema as a warning
+  and marks only the collections it can reference as incomplete
 - Errors carrying a Directus status (e.g. 403) are answered with it; a collection missing in the schema is
   answered like a forbidden one (403)
 - Logging through the Directus logger with structured context; per-request messages are debug level
 
 ### Added
-- `usage_summary.can_delete` / `usage_summary.error` and `usage_locations[].restricted` (optional members; the
-  response shape is otherwise unchanged)
+- `usage_summary.can_delete` / `usage_summary.error` (only on failure), `usage_summary.restricted_count` and
+  restricted locations `{ "restricted": true }`; the response shape is otherwise unchanged
 
 ### Fixed
 - **Fail closed**: a failing usage query no longer turns into "not used". The item gets
@@ -44,10 +61,16 @@ details, `POST /:collection/detail` are called).
   error is logged
 - Items with the key `0` were dropped from the response
 - A field selection without the primary key returned no items
+- Empty strings are no valid keys in `ids` (400)
 
 ### Known issues
-- Expandable Blocks up to 1.3.6 decide from the listed locations and do not read `can_delete` / `error`: when a
-  usage query fails and nothing was found, they still show the item as unused
+- Expandable Blocks up to 1.3.6 compare only the parent's key with the current item (a usage in another
+  collection with the same key counts as "on this page"), ignore `can_delete` / `error` (when a usage query
+  fails and nothing was found they still show the item as unused) and show a restricted usage as
+  `undefined #undefined`. Upgrade to Expandable Blocks 1.4.0, which checks usage natively
+- Links that exist only in a saved content version (not yet promoted) are not found
+- On a database with case-insensitive collation, a usage whose stored key differs from the item's key only in
+  case can be missed
 - `area` is no longer filled (it was specific to `expandable_expandable`); parent titles come from the first of
   `title`, `name`, `headline`, `label`, `heading` (the display template is not used)
 
