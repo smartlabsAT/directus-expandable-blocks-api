@@ -40,7 +40,7 @@ describe('Health Endpoint', () => {
         
         expect(mockRes.json).toHaveBeenCalledWith({
             status: 'ok',
-            version: '0.3.0',
+            version: '0.4.0',
             description: 'Expandable Blocks API - Relation/Usage Tracking'
         });
     });

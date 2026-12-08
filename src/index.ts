@@ -5,6 +5,9 @@ import { errorHandler } from './middleware/error-handler';
 import { securityHeaders, corsMiddleware } from './middleware/security-headers';
 import { rateLimitMiddleware } from './middleware/rate-limit';
 
+/** Version reported by GET /health - keep in step with package.json */
+const API_VERSION = '0.4.0';
+
 // Explicit type: the inferred type points into the SDK's own copy of @directus/types, which a
 // declaration cannot name (TS2883)
 const endpoint: ReturnType<typeof defineEndpoint> = defineEndpoint({
@@ -22,7 +25,7 @@ const endpoint: ReturnType<typeof defineEndpoint> = defineEndpoint({
         router.get('/health', (_req: any, res: any) => {
             res.json({ 
                 status: 'ok', 
-                version: '0.3.0',
+                version: API_VERSION,
                 description: 'Expandable Blocks API - Relation/Usage Tracking'
             });
         });
