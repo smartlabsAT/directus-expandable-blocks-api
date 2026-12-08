@@ -28,8 +28,11 @@ function isKeyList(value: unknown): value is PrimaryKey[] {
     return Array.isArray(value) && value.every(hasKey);
 }
 
-/** What the user sees of a usage they cannot read: that it exists */
-const RESTRICTED_LOCATION: Readonly<RestrictedUsageLocation> = Object.freeze({ restricted: true });
+/**
+ * What the user sees of a usage they cannot read: that it exists. The title is fixed and generic - interfaces up
+ * to 1.3.6 show it instead of `collection #id`, which they print when a location has no title.
+ */
+const RESTRICTED_LOCATION: Readonly<RestrictedUsageLocation> = Object.freeze({ restricted: true, title: 'Restricted usage' });
 
 function isRestricted(location: ItemUsageLocation): location is RestrictedUsageLocation {
     return 'restricted' in location && location.restricted === true;

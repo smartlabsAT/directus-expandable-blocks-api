@@ -35,6 +35,8 @@ export interface UsageLocation {
  */
 export interface RestrictedUsageLocation {
     restricted: true;
+    /** Fixed, generic title (nothing derived from data), shown by interfaces up to 1.3.6 */
+    title: string;
 }
 
 /** An entry of `usage_locations` */

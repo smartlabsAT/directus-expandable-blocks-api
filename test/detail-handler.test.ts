@@ -508,7 +508,8 @@ describe('DetailHandler', () => {
     });
 
     describe('permissions on usages', () => {
-        const RESTRICTED = { restricted: true };
+        // Fixed and generic: nothing derived from data; interfaces up to 1.3.6 show the title instead of `collection #id`
+        const RESTRICTED = { restricted: true, title: 'Restricted usage' };
 
         function locationsOf(result: any, key: number) {
             return itemOf(result, key).usage_locations;

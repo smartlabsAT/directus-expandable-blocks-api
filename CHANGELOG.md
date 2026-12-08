@@ -21,8 +21,9 @@ details, `POST /:collection/detail` are called).
 - **Anonymized usages**: a usage is only described when the user can read - through ItemsService with the request
   accountability - the row that holds the item's key including the fields that hold it (junction row with item
   and parent fields, or the referencing item with its M2O field) and, for a junction, the parent item. Otherwise,
-  or when the check fails, it is listed as `{ "restricted": true }` without collection, key, field or value,
-  counted in `usage_summary.total_count` and `usage_summary.restricted_count`. Admins see every usage
+  or when the check fails, it is listed as `{ "restricted": true, "title": "Restricted usage" }` - a fixed,
+  generic title, without collection, key, field or value - and counted in `usage_summary.total_count` and
+  `usage_summary.restricted_count`. Admins see every usage
 - `GET /health` tells only status and version (the `description` member was removed)
 
 ### Changed
@@ -53,7 +54,8 @@ details, `POST /:collection/detail` are called).
 
 ### Added
 - `usage_summary.can_delete` / `usage_summary.error` (only on failure), `usage_summary.restricted_count` and
-  restricted locations `{ "restricted": true }`; the response shape is otherwise unchanged
+  restricted locations `{ "restricted": true, "title": "Restricted usage" }`; the response shape is otherwise
+  unchanged
 
 ### Fixed
 - **Fail closed**: a failing usage query no longer turns into "not used". The item gets
@@ -66,8 +68,8 @@ details, `POST /:collection/detail` are called).
 ### Known issues
 - Expandable Blocks up to 1.3.6 compare only the parent's key with the current item (a usage in another
   collection with the same key counts as "on this page"), ignore `can_delete` / `error` (when a usage query
-  fails and nothing was found they still show the item as unused) and show a restricted usage as
-  `undefined #undefined`. Upgrade to Expandable Blocks 1.4.0, which checks usage natively
+  fails and nothing was found they still show the item as unused). Upgrade to Expandable Blocks 1.4.0, which
+  checks usage natively
 - Links that exist only in a saved content version (not yet promoted) are not found
 - On a database with case-insensitive collation, a usage whose stored key differs from the item's key only in
   case can be missed

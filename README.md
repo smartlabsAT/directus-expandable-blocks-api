@@ -98,7 +98,8 @@ Requires a signed-in user (403 otherwise). System collections (`directus_*`) are
           "junction_id": 101  // Critical for relationship management
         },
         {
-          "restricted": true  // A usage the user cannot read: counted, nothing else shown
+          "restricted": true,  // A usage the user cannot read: counted, nothing about it shown
+          "title": "Restricted usage"  // Fixed text, the same for every restricted usage
         }
       ],
       "usage_summary": {
@@ -136,7 +137,7 @@ Each usage location the user can read includes:
 - `title`, `status`, `path`: the parent's title (`title`, `name`, `headline`, `label` or `heading`), its `status` value and `/` + its `slug` - each only when the user can read it
 - `edit_url`: the admin app path of the parent item
 
-A usage the user cannot read is listed as `{ "restricted": true }` - without collection, key, field or any value.
+A usage the user cannot read is listed as `{ "restricted": true, "title": "Restricted usage" }` - a fixed, generic title, without collection, key, field or any value.
 
 `usage_summary.total_count` is the number of locations, restricted ones included; `usage_summary.restricted_count` the number of restricted ones.
 
@@ -148,11 +149,11 @@ The usage is counted with the database connection, so all stored relations are c
 
 - **Signed-in users only**: every route except `GET /health` answers 403 to a request without a user. Directus gives a request without token the public role (`user: null`) - that is refused as well.
 - **No system collections**: `/detail` refuses `directus_*` collections, and the usage search never follows a relation of a system collection (their rows, e.g. sessions, can carry secrets as keys).
-- **Every detail checked with the user's permissions**: the items are read through Directus' ItemsService with the request's accountability. A usage is only described when the user can read, the same way, the row that holds the item's key including the fields that hold it (the junction row with its item and parent fields, or the referencing item with its M2O field) and - for a junction - the parent item. Otherwise it is anonymized to `{ "restricted": true }`; a failing check anonymizes as well. Sort, title, status and path are each read in a selection of their own. Admins see every usage.
+- **Every detail checked with the user's permissions**: the items are read through Directus' ItemsService with the request's accountability. A usage is only described when the user can read, the same way, the row that holds the item's key including the fields that hold it (the junction row with its item and parent fields, or the referencing item with its M2O field) and - for a junction - the parent item. Otherwise it is anonymized to `{ "restricted": true, "title": "Restricted usage" }`; a failing check anonymizes as well. Sort, title, status and path are each read in a selection of their own. Admins see every usage.
 
 ### Known limitations
 
-- Expandable Blocks up to 1.3.6 compare only the parent's key with the current item: a usage in another collection with the same key counts as "on this page". They also ignore `can_delete` and `error`, so when a usage query fails and nothing was found they still show the item as unused, and they show a restricted usage as `undefined #undefined`. Upgrade to Expandable Blocks 1.4.0, which checks usage natively.
+- Expandable Blocks up to 1.3.6 compare only the parent's key with the current item: a usage in another collection with the same key counts as "on this page". They also ignore `can_delete` and `error`, so when a usage query fails and nothing was found they still show the item as unused. Upgrade to Expandable Blocks 1.4.0, which checks usage natively.
 - Links that exist only in a saved content version (not yet promoted) are not found.
 - On a database with case-insensitive collation, a usage whose stored key differs from the item's key only in case can be missed.
 - Parent titles come from the first of `title`, `name`, `headline`, `label` or `heading`; the collection's display template is not used.
