@@ -1,3 +1,5 @@
+import type { SchemaOverview } from '@directus/types';
+
 export class ServiceFactory {
     private services: Map<string, any> = new Map();
     
@@ -74,7 +76,19 @@ export class ServiceFactory {
     getSchema(): any {
         return this.context.schema;
     }
-    
+
+    /**
+     * Load the current Directus schema: through the endpoint context's getSchema() (Directus 11 / 12), else the
+     * schema given with the context
+     * @returns Schema overview, or null when none is available
+     */
+    async loadSchema(): Promise<SchemaOverview | null> {
+        if (typeof this.context.getSchema === 'function') {
+            return (await this.context.getSchema()) ?? null;
+        }
+        return this.context.schema ?? null;
+    }
+
     /**
      * Create service instances based on name
      * @param name - Service name

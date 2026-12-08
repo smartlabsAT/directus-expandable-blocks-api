@@ -1,44 +1,84 @@
-import type { Knex } from 'knex';
-import type { 
-    DirectusRequest, 
-    DirectusResponse
+import type { Item, PrimaryKey } from '@directus/types';
+import type {
+    DirectusRequest,
+    DirectusResponse,
+    ItemsService,
+    Logger
 } from '../types/directus-api';
-import type { ItemWithUsage, UsageLocation, UsageSummary } from '../types/common';
+import type { ItemUsageLocation, ItemWithUsage, RestrictedUsageLocation, UsageLocation, UsageSummary } from '../types/common';
 import type { ServiceFactory } from '../factories/ServiceFactory';
+import type { UsageSchema } from '../services/usage-references';
+import { findUsages, type FoundUsage } from '../services/usage-locations';
+import { findVisibleUsages } from '../services/usage-visibility';
+import { describeUsages, type VisibleUsage } from '../services/parent-details';
+import { errorStatus, ForbiddenRequestError, GENERIC_ERROR_MESSAGE, INTERNAL_ERROR_STATUS } from '../utils/errors';
+import { chunked, hasKey, isSystemCollection, MAX_IDS_PER_REQUEST, uniqueKeys } from '../utils/schema-helpers';
+
+const BAD_REQUEST_STATUS = 400;
+/** Field selection that reads every field the user may read */
+const ALL_FIELDS = '*';
+/** Separates the names of a field selection given as a string */
+const FIELD_SEPARATOR = ',';
+/** Separates the levels of a nested field (not supported: only fields of the items themselves are read) */
+const NESTED_FIELD_SEPARATOR = '.';
+
+/** A list of primary keys: non-empty strings and finite numbers (0 included) */
+function isKeyList(value: unknown): value is PrimaryKey[] {
+    return Array.isArray(value) && value.every(hasKey);
+}
 
 /**
- * Handler for retrieving item details with usage tracking across M2A relationships
- * This is the core functionality that native Directus API cannot provide
+ * What the user sees of a usage they cannot read: that it exists. The title is fixed and generic - interfaces up
+ * to 1.3.6 show it instead of `collection #id`, which they print when a location has no title.
+ */
+const RESTRICTED_LOCATION: Readonly<RestrictedUsageLocation> = Object.freeze({ restricted: true, title: 'Restricted usage' });
+
+function isRestricted(location: ItemUsageLocation): location is RestrictedUsageLocation {
+    return 'restricted' in location && location.restricted === true;
+}
+
+/**
+ * Handler for retrieving item details with usage tracking across the relations of the schema.
+ * This is the core functionality that the native Directus API cannot provide.
+ *
+ * Only signed-in users are served, and never for a system collection. The items are read with the user's
+ * permissions. Their usage is counted completely (usage-locations.ts); a usage is only described when the user
+ * can read every part of it (usage-visibility.ts), otherwise it is shown as `{ restricted: true }`.
  */
 export class DetailHandler {
-    constructor(private serviceFactory: ServiceFactory, private logger: any) {}
-    
+    constructor(private serviceFactory: ServiceFactory, private logger?: Logger) {}
+
     async handle(req: DirectusRequest, res: DirectusResponse): Promise<void> {
-        const { collection } = req.params;
-        const { ids, fields } = req.body;
-        
-        if (!ids || !Array.isArray(ids)) {
-            res.status(400).json({ error: 'Invalid ids parameter' });
+        // Express 5 types a route parameter as string | string[]; this route has a single :collection segment
+        const collection = typeof req.params.collection === 'string' ? req.params.collection : undefined;
+        const { ids, fields } = req.body ?? {};
+
+        if (!isKeyList(ids)) {
+            res.status(BAD_REQUEST_STATUS).json({ error: 'Invalid ids parameter' });
             return;
         }
-        
+
+        // Answered the same for every collection, before anything about it is looked at
+        if (ids.length === 0) {
+            res.status(BAD_REQUEST_STATUS).json({ error: 'ids must not be empty' });
+            return;
+        }
+
+        if (ids.length > MAX_IDS_PER_REQUEST) {
+            res.status(BAD_REQUEST_STATUS).json({ error: `At most ${MAX_IDS_PER_REQUEST} ids per request` });
+            return;
+        }
+
         if (!collection) {
-            res.status(400).json({ error: 'Collection parameter is required' });
+            res.status(BAD_REQUEST_STATUS).json({ error: 'Collection parameter is required' });
             return;
         }
-        
+
         try {
-            this.logger?.info(`DetailHandler: Loading items for collection ${collection}, ids: ${ids.join(', ')}`);
-            this.logger?.debug('Request context:', { 
-                hasAccountability: !!req.accountability, 
-                hasSchema: !!req.schema,
-                serviceFactoryContext: !!this.serviceFactory 
-            });
-            
-            const items = await this.loadItems(collection, ids, fields, req.accountability);
-            
-            this.logger?.info(`DetailHandler: Successfully loaded ${items.length} items`);
-            res.json({ 
+            this.logger?.debug({ collection, ids }, 'DetailHandler: loading items');
+            const items = await this.loadItems(collection, ids, fields, req);
+            this.logger?.debug({ collection, count: items.length }, 'DetailHandler: items loaded');
+            res.json({
                 data: items,
                 meta: {
                     collection,
@@ -47,265 +87,172 @@ export class DetailHandler {
                 }
             });
         } catch (error) {
-            this.logger?.error('DetailHandler error:', error);
-            res.status(500).json({ 
-                error: 'Failed to load items', 
-                details: error instanceof Error ? error.message : 'Unknown error' 
+            const status = errorStatus(error) ?? INTERNAL_ERROR_STATUS;
+            const context = { err: error, collection };
+            if (status >= INTERNAL_ERROR_STATUS) {
+                // The message of a server error stays in the log: a database error carries SQL and bindings
+                this.logger?.error(context, 'DetailHandler: failed to load items');
+                res.status(status).json({ error: GENERIC_ERROR_MESSAGE });
+                return;
+            }
+            this.logger?.warn(context, 'DetailHandler: request refused');
+            res.status(status).json({
+                error: 'Failed to load items',
+                details: error instanceof Error ? error.message : 'Unknown error'
             });
         }
     }
-    
+
     /**
-     * Load items from the specified collection with usage information
-     * Optimized to batch load usage data for better performance
+     * Load the items with the user's permissions and add where each of them is used.
+     * A collection that is not in the schema is answered like one the user may not read.
      */
     private async loadItems(
-        collection: string, 
-        ids: (number | string)[], 
-        fields?: string,
-        _accountability?: any
+        collection: string,
+        ids: PrimaryKey[],
+        fields: string | string[] | undefined,
+        req: DirectusRequest
     ): Promise<ItemWithUsage[]> {
-        const database = this.serviceFactory.getDatabase();
-        
-        try {
-            this.logger?.debug(`Loading items from collection ${collection}:`, { ids, fields });
-            
-            // Build field selection
-            const fieldList = this.parseFields(fields);
-            const query = database.select(fieldList).from(collection).whereIn('id', ids);
-            const items = await query;
-            
-            this.logger?.info(`Loaded ${items.length} items from ${collection}`);
-            
-            // Batch load all usage information for performance
-            const allUsageLocations = await this.batchGetUsageLocations(database, collection, ids);
-            
-            // Map items with their usage information
-            const itemsWithUsage: ItemWithUsage[] = items.map((item: any) => {
-                if (!item || !item.id) {
-                    this.logger?.warn(`Skipping invalid item:`, item);
-                    return null;
-                }
-                
-                const usageLocations = allUsageLocations.get(String(item.id)) || [];
-                const usageSummary = this.buildUsageSummary(usageLocations);
-                
-                return {
-                    ...item,
-                    usage_locations: usageLocations,
-                    usage_summary: usageSummary
-                };
-            }).filter(Boolean) as ItemWithUsage[];
-            
-            return itemsWithUsage;
-        } catch (error) {
-            this.logger?.error(`Failed to load items from collection ${collection}:`, error);
-            throw error;
-        }
+        // Directus gives every request an accountability (public role: user null); only users are served
+        const accountability = req.accountability;
+        if (!accountability?.user) throw new ForbiddenRequestError();
+        // System collections hold secrets (sessions, shares, ...): never through the companion
+        if (isSystemCollection(collection)) throw new ForbiddenRequestError();
+
+        const schema: UsageSchema | null = req.schema ?? await this.serviceFactory.loadSchema();
+        if (!schema) throw new Error('Directus schema is not available');
+        const primaryKeyField = schema.collections[collection]?.primary;
+        if (!primaryKeyField) throw new ForbiddenRequestError();
+
+        const serviceOf = (name: string): ItemsService =>
+            this.serviceFactory.getItemsService(name, { accountability, schema });
+        const itemFields = this.itemFields(fields, primaryKeyField);
+        const rows: Item[] = [];
+        for (const chunk of chunked(uniqueKeys(ids))) rows.push(...await serviceOf(collection).readMany(chunk, { fields: itemFields }));
+        const items = rows.filter((row) => {
+            if (hasKey(row[primaryKeyField])) return true;
+            this.logger?.warn({ collection, primaryKeyField }, 'DetailHandler: skipping an item without primary key');
+            return false;
+        });
+
+        const keys = items.map((item) => item[primaryKeyField] as PrimaryKey);
+        const { usages, hidden, failed } = await findUsages(this.serviceFactory.getDatabase(), schema, collection, keys, this.logger);
+        const visible = accountability.admin === true
+            ? new Set(usages)
+            : await findVisibleUsages(usages, { schema, collection, readerOf: serviceOf, logger: this.logger });
+        const locations = this.locationsOf(usages, visible, hidden);
+        await describeUsages(locations.visible, schema, serviceOf, this.logger);
+
+        return items.map((item) => {
+            const usageLocations = locations.byItem.get(String(item[primaryKeyField])) ?? [];
+            return {
+                ...item,
+                usage_locations: usageLocations,
+                usage_summary: this.buildUsageSummary(usageLocations, failed)
+            };
+        });
     }
-    
+
+    /**
+     * The location of every usage, per item key: described when visible, else anonymized. Usages through system
+     * collections (`hidden`) are always anonymized. The restricted entries come after all visible ones, so their
+     * position does not tell which relation they belong to.
+     */
+    private locationsOf(usages: readonly FoundUsage[], visible: ReadonlySet<FoundUsage>, hidden: ReadonlyMap<string, number>): {
+        byItem: Map<string, ItemUsageLocation[]>;
+        visible: VisibleUsage[];
+    } {
+        const shownByItem = new Map<string, UsageLocation[]>();
+        const restrictedByItem = new Map<string, number>(hidden);
+        const described: VisibleUsage[] = [];
+        for (const usage of usages) {
+            if (!visible.has(usage)) {
+                restrictedByItem.set(usage.itemKey, (restrictedByItem.get(usage.itemKey) ?? 0) + 1);
+                continue;
+            }
+            const { parent } = usage.reference;
+            const location: UsageLocation = { collection: parent.collection, id: usage.parentKey, field: parent.field };
+            if (parent.keyField) location.junction_id = usage.rowKey;
+            described.push({ usage, location });
+            const list = shownByItem.get(usage.itemKey);
+            if (list) list.push(location);
+            else shownByItem.set(usage.itemKey, [location]);
+        }
+
+        const byItem = new Map<string, ItemUsageLocation[]>();
+        for (const itemKey of new Set([...shownByItem.keys(), ...restrictedByItem.keys()])) {
+            const restricted = Array.from({ length: restrictedByItem.get(itemKey) ?? 0 }, () => RESTRICTED_LOCATION);
+            byItem.set(itemKey, [...(shownByItem.get(itemKey) ?? []), ...restricted]);
+        }
+        return { byItem, visible: described };
+    }
+
+    /** Fields to read: the requested fields of the items themselves, always with the primary key */
+    private itemFields(fields: string | string[] | undefined, primaryKeyField: string): string[] {
+        const selected = this.parseFields(fields);
+        return selected.includes(ALL_FIELDS) || selected.includes(primaryKeyField) ? selected : [...selected, primaryKeyField];
+    }
+
     /**
      * Parse field selection string/array into proper field list
      */
     private parseFields(fields?: string | string[]): string[] {
-        if (!fields) return ['*'];
-        
         if (typeof fields === 'string') {
-            if (fields === '*' || fields.includes('*.*')) {
-                return ['*'];
+            if (fields === ALL_FIELDS || fields.includes(`${ALL_FIELDS}${NESTED_FIELD_SEPARATOR}${ALL_FIELDS}`)) {
+                return [ALL_FIELDS];
             }
-            return fields.split(',')
+            const selected = fields.split(FIELD_SEPARATOR)
                 .map(f => f.trim())
-                .filter(f => !f.includes('.')) || ['*'];
+                .filter(f => f !== '' && !f.includes(NESTED_FIELD_SEPARATOR));
+            return selected.length > 0 ? selected : [ALL_FIELDS];
         }
-        
+
         if (Array.isArray(fields)) {
-            const filtered = fields.filter(f => typeof f === 'string' && !f.includes('.'));
-            return filtered.length > 0 ? filtered : ['*'];
+            const selected = fields.filter(f => typeof f === 'string' && f !== '' && !f.includes(NESTED_FIELD_SEPARATOR));
+            return selected.length > 0 ? selected : [ALL_FIELDS];
         }
-        
-        return ['*'];
+
+        return [ALL_FIELDS];
     }
-    
+
     /**
-     * Batch load usage locations for multiple items for better performance
+     * Build usage summary statistics. Restricted locations are counted, but not by collection, status or field.
+     * An incomplete usage (a failed query) may not be taken for "not used": it is marked with error and
+     * can_delete false.
      */
-    private async batchGetUsageLocations(
-        database: Knex, 
-        collection: string, 
-        itemIds: (number | string)[]
-    ): Promise<Map<string, UsageLocation[]>> {
-        const usageMap = new Map<string, UsageLocation[]>();
-        
-        try {
-            // Initialize map with empty arrays
-            itemIds.forEach(id => usageMap.set(String(id), []));
-            
-            // Batch load page usages
-            const pageUsages = await this.batchFindPageUsages(database, collection, itemIds);
-            pageUsages.forEach((locations, itemId) => {
-                const existing = usageMap.get(itemId) || [];
-                usageMap.set(itemId, [...existing, ...locations]);
-            });
-            
-            // Batch load expandable usages
-            const expandableUsages = await this.batchFindExpandableUsages(database, collection, itemIds);
-            expandableUsages.forEach((locations, itemId) => {
-                const existing = usageMap.get(itemId) || [];
-                usageMap.set(itemId, [...existing, ...locations]);
-            });
-            
-            return usageMap;
-        } catch (error) {
-            this.logger?.warn(`Failed to batch get usage locations:`, error);
-            return usageMap;
-        }
-    }
-    
-    /**
-     * Batch find usage in pages via pages_m2a junction table
-     */
-    private async batchFindPageUsages(
-        database: Knex, 
-        collection: string, 
-        itemIds: (number | string)[]
-    ): Promise<Map<string, UsageLocation[]>> {
-        const usageMap = new Map<string, UsageLocation[]>();
-        
-        try {
-            const stringIds = itemIds.map(id => String(id));
-            
-            const results = await database
-                .select([
-                    'm2a.id',
-                    'm2a.pages_id',
-                    'm2a.collection',
-                    'm2a.item',
-                    'm2a.sort',
-                    'p.id as page_id',
-                    'p.title as page_title',
-                    'p.status as page_status',
-                    'p.slug as page_slug'
-                ])
-                .from('pages_m2a as m2a')
-                .leftJoin('pages as p', 'm2a.pages_id', 'p.id')
-                .where('m2a.collection', collection)
-                .whereIn('m2a.item', stringIds);
-            
-            // Group results by item ID
-            results.forEach((row: any) => {
-                const itemId = String(row.item);
-                const location: UsageLocation = {
-                    id: row.page_id || row.pages_id,
-                    collection: 'pages',
-                    title: row.page_title || `Page ${row.page_id || row.pages_id}`,
-                    status: row.page_status || 'draft',
-                    field: 'content',
-                    sort: row.sort || 0,
-                    path: row.page_slug ? `/${row.page_slug}` : undefined,
-                    edit_url: row.page_id ? `/admin/content/pages/${row.page_id}` : undefined,
-                    junction_id: row.id
-                };
-                
-                if (!usageMap.has(itemId)) {
-                    usageMap.set(itemId, []);
-                }
-                usageMap.get(itemId)!.push(location);
-            });
-            
-            return usageMap;
-        } catch (error) {
-            this.logger?.warn(`Failed to batch find page usages:`, error);
-            return usageMap;
-        }
-    }
-    
-    /**
-     * Batch find usage in expandable blocks via expandable_expandable junction table
-     */
-    private async batchFindExpandableUsages(
-        database: Knex,
-        collection: string,
-        itemIds: (number | string)[]
-    ): Promise<Map<string, UsageLocation[]>> {
-        const usageMap = new Map<string, UsageLocation[]>();
-        
-        try {
-            const stringIds = itemIds.map(id => String(id));
-            
-            const results = await database
-                .select([
-                    'ee.id',
-                    'ee.expandable_id',
-                    'ee.collection',
-                    'ee.item',
-                    'ee.sort',
-                    'ee.area',
-                    'e.id as parent_id',
-                    'e.status as parent_status',
-                    'e.area as parent_area'
-                ])
-                .from('expandable_expandable as ee')
-                .leftJoin('expandable as e', 'ee.expandable_id', 'e.id')
-                .where('ee.collection', collection)
-                .whereIn('ee.item', stringIds);
-            
-            // Group results by item ID
-            results.forEach((row: any) => {
-                const itemId = String(row.item);
-                const location: UsageLocation = {
-                    id: row.parent_id || row.expandable_id,
-                    collection: 'expandable',
-                    title: `Expandable Block ${row.parent_id || row.expandable_id} (${row.area || row.parent_area})`,
-                    status: row.parent_status || 'draft',
-                    field: row.area || 'main',
-                    sort: row.sort || 0,
-                    edit_url: row.parent_id ? `/admin/content/expandable/${row.parent_id}` : undefined,
-                    junction_id: row.id,
-                    area: row.area || row.parent_area
-                };
-                
-                if (!usageMap.has(itemId)) {
-                    usageMap.set(itemId, []);
-                }
-                usageMap.get(itemId)!.push(location);
-            });
-            
-            return usageMap;
-        } catch (error) {
-            this.logger?.warn(`Failed to batch find expandable usages:`, error);
-            return usageMap;
-        }
-    }
-    
-    /**
-     * Build usage summary statistics
-     */
-    private buildUsageSummary(usageLocations: UsageLocation[]): UsageSummary {
+    private buildUsageSummary(usageLocations: ItemUsageLocation[], failed = false): UsageSummary {
         const byCollection: Record<string, number> = {};
         const byStatus: Record<string, number> = {};
         const byField: Record<string, number> = {};
-        
+        let restrictedCount = 0;
+
         for (const location of usageLocations) {
+            if (isRestricted(location)) {
+                restrictedCount++;
+                continue;
+            }
+
             // Count by collection
             byCollection[location.collection] = (byCollection[location.collection] || 0) + 1;
-            
+
             // Count by status
             if (location.status) {
                 byStatus[location.status] = (byStatus[location.status] || 0) + 1;
             }
-            
-            // Count by field/area
+
+            // Count by field
             if (location.field) {
                 byField[location.field] = (byField[location.field] || 0) + 1;
             }
         }
-        
+
         return {
             total_count: usageLocations.length,
+            restricted_count: restrictedCount,
             by_collection: byCollection,
             by_status: byStatus,
-            by_field: byField
+            by_field: byField,
+            ...(failed ? { can_delete: false, error: true } : {})
         };
     }
 }

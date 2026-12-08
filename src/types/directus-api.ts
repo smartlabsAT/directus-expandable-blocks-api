@@ -32,11 +32,12 @@ export interface DirectusContext {
     [key: string]: any;
 }
 
+/** The Directus logger (pino): a message, or an object with structured context followed by the message */
 export interface Logger {
-    info(message: string, ...args: any[]): void;
-    warn(message: string, ...args: any[]): void;
-    error(message: string, ...args: any[]): void;
-    debug(message: string, ...args: any[]): void;
+    info(objOrMessage: unknown, ...args: unknown[]): void;
+    warn(objOrMessage: unknown, ...args: unknown[]): void;
+    error(objOrMessage: unknown, ...args: unknown[]): void;
+    debug(objOrMessage: unknown, ...args: unknown[]): void;
 }
 
 export interface ItemsService {
