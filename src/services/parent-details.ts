@@ -1,13 +1,15 @@
 /**
- * Title, status and path of the items that use an item, read with the user's permissions (ItemsService with the
- * request accountability). A parent the user cannot read gets none of them (nor the junction's sort value) and is
- * marked `restricted`: no value of an item the user cannot read leaves the server, only keys.
+ * Details of the usages the user may see (usage-visibility.ts): the junction's sort value and the parent's title,
+ * status and path. Each is read in a selection of its own through ItemsService with the request accountability,
+ * so a field the user may not read only costs that detail.
  */
-import type { Item, PrimaryKey } from '@directus/types';
+import type { PrimaryKey } from '@directus/types';
 import type { UsageLocation } from '../types/common';
 import type { Logger } from '../types/directus-api';
-import { errorStatus, FORBIDDEN_STATUS } from '../utils/errors';
-import type { UsageCollection, UsageSchema } from './usage-references';
+import { groupBy, hasColumn, isSystemCollection } from '../utils/schema-helpers';
+import { readRowsByKey, type ItemsReaderFactory } from './item-reads';
+import type { FoundUsage } from './usage-locations';
+import type { UsageSchema } from './usage-references';
 
 /** Fields that can hold the title of an item, in order of preference (as in expandable-blocks) */
 export const TITLE_FIELDS = ['title', 'name', 'headline', 'label', 'heading'] as const;
@@ -17,122 +19,89 @@ const STATUS_FIELD = 'status';
 const SLUG_FIELD = 'slug';
 /** Admin app path of the items of a collection */
 const CONTENT_PATH = '/admin/content';
-/** Prefix of the Directus system collections */
-const SYSTEM_COLLECTION_PREFIX = 'directus_';
-/** Admin app paths of the system collections whose items have an own page */
-const SYSTEM_ITEM_PATHS: Readonly<Record<string, string>> = {
-    directus_users: '/admin/users',
-    directus_files: '/admin/files'
-};
 
-/** The part of an ItemsService the parents are read with */
-export interface ItemsReader {
-    readMany(keys: PrimaryKey[], query: { fields: string[] }): Promise<Item[]>;
+/** A usage the user may see and the location it is shown as */
+export interface VisibleUsage {
+    usage: FoundUsage;
+    location: UsageLocation;
 }
 
-/** An ItemsService of a collection with the request accountability */
-export type ItemsReaderFactory = (collection: string) => ItemsReader;
-
-/** Admin app path of an item; undefined for a system collection without an item page */
+/** Admin app path of an item of a (non-system) collection */
 export function editUrlOf(collection: string, key: PrimaryKey): string | undefined {
-    const encodedKey = encodeURIComponent(String(key));
-    const systemPath = SYSTEM_ITEM_PATHS[collection];
-    if (systemPath) return `${systemPath}/${encodedKey}`;
-    if (collection.startsWith(SYSTEM_COLLECTION_PREFIX)) return undefined;
-    return `${CONTENT_PATH}/${encodeURIComponent(collection)}/${encodedKey}`;
-}
-
-function hasColumn(definition: UsageCollection, field: string): boolean {
-    const known = definition.fields[field];
-    return !!known && known.alias !== true;
+    if (isSystemCollection(collection)) return undefined;
+    return `${CONTENT_PATH}/${encodeURIComponent(collection)}/${encodeURIComponent(String(key))}`;
 }
 
 const nonEmptyString = (value: unknown): string | undefined =>
     typeof value === 'string' && value.trim() !== '' ? value : undefined;
 
-/** Unique keys, compared as strings */
-function uniqueKeys(keys: readonly PrimaryKey[]): PrimaryKey[] {
-    return [...new Map(keys.map((key) => [String(key), key])).values()];
-}
-
-/**
- * The parents of a collection the user can read, by key (as string). Fields the user cannot read make Directus
- * refuse the whole request; the parents are then read with their key only (readable, without details). A
- * collection the user cannot read at all gives no parent.
- */
-async function readParents(
-    reader: ItemsReader,
-    collection: string,
-    primaryKeyField: string,
-    detailFields: string[],
-    keys: PrimaryKey[],
-    logger?: Logger
-): Promise<Map<string, Item>> {
-    const attempts = detailFields.length > 0 ? [[primaryKeyField, ...detailFields], [primaryKeyField]] : [[primaryKeyField]];
-    for (const fields of attempts) {
-        try {
-            const rows = await reader.readMany(keys, { fields });
-            return new Map(rows.map((row) => [String(row[primaryKeyField]), row]));
-        } catch (error) {
-            const context = { err: error, collection, fields };
-            if (errorStatus(error) === FORBIDDEN_STATUS) logger?.debug(context, 'Usage search: parent fields not readable');
-            else logger?.warn(context, 'Usage search: reading the parents failed');
+/** The sort values of the junction rows, read with the user's permissions */
+async function addSortValues(entries: readonly VisibleUsage[], readerOf: ItemsReaderFactory, logger?: Logger): Promise<void> {
+    const sorted = entries.filter((entry) => entry.usage.reference.sortField);
+    await Promise.all([...groupBy(sorted, (entry) => entry.usage.reference)].map(async ([reference, group]) => {
+        const sortField = reference.sortField!;
+        const rows = await readRowsByKey(
+            readerOf(reference.collection),
+            reference.collection,
+            reference.primaryKeyField,
+            group.map((entry) => entry.usage.rowKey),
+            [reference.primaryKeyField, sortField],
+            logger
+        );
+        for (const entry of group) {
+            const sort = rows.get(String(entry.usage.rowKey))?.[sortField];
+            if (typeof sort === 'number') entry.location.sort = sort;
         }
-    }
-    return new Map();
+    }));
 }
 
-/** Fills the details of the locations of one parent collection */
-async function describeCollection(
+/** One detail of the parents: the field it is read from and where it goes */
+interface ParentDetail {
+    field: string;
+    apply(location: UsageLocation, value: string): void;
+}
+
+/** Title, status and path of the parents of one collection, each from a selection of its own */
+async function addParentDetails(
     collection: string,
-    locations: UsageLocation[],
-    schema: UsageSchema,
-    readerOf: ItemsReaderFactory,
-    logger?: Logger
-): Promise<void> {
-    const definition = schema.collections[collection];
-    const titleField = definition ? TITLE_FIELDS.find((field) => hasColumn(definition, field)) : undefined;
-    const detailFields = definition
-        ? [titleField, STATUS_FIELD, SLUG_FIELD].filter((field): field is string => !!field && hasColumn(definition, field))
-        : [];
-    const parents = definition
-        ? await readParents(readerOf(collection), collection, definition.primary, [...new Set(detailFields)], uniqueKeys(locations.map((location) => location.id)), logger)
-        : new Map<string, Item>();
-
-    for (const location of locations) {
-        const parent = parents.get(String(location.id));
-        if (!parent) {
-            // Only keys stay: the junction's sort value tells about the content of the parent as well
-            delete location.sort;
-            location.restricted = true;
-            continue;
-        }
-        const title = titleField ? nonEmptyString(parent[titleField]) : undefined;
-        if (title !== undefined) location.title = title;
-        const status = nonEmptyString(parent[STATUS_FIELD]);
-        if (status !== undefined) location.status = status;
-        const slug = nonEmptyString(parent[SLUG_FIELD]);
-        if (slug !== undefined) location.path = `/${slug}`;
-    }
-}
-
-/**
- * Adds edit_url to every location and title, status and path of the parents the user can read (one read per
- * parent collection); marks the others as restricted. Changes the given locations.
- */
-export async function describeParents(
     locations: readonly UsageLocation[],
     schema: UsageSchema,
     readerOf: ItemsReaderFactory,
     logger?: Logger
 ): Promise<void> {
-    const byCollection = new Map<string, UsageLocation[]>();
-    for (const location of locations) {
+    const definition = schema.collections[collection];
+    if (!definition) return;
+    const titleField = TITLE_FIELDS.find((field) => hasColumn(definition, field));
+    const details: ParentDetail[] = [
+        ...(titleField ? [{ field: titleField, apply: (location: UsageLocation, value: string) => { location.title = value; } }] : []),
+        { field: STATUS_FIELD, apply: (location, value) => { location.status = value; } },
+        { field: SLUG_FIELD, apply: (location, value) => { location.path = `/${value}`; } }
+    ];
+    const keys = locations.map((location) => location.id);
+    const reader = readerOf(collection);
+    for (const detail of details.filter((candidate) => hasColumn(definition, candidate.field))) {
+        const rows = await readRowsByKey(reader, collection, definition.primary, keys, [definition.primary, detail.field], logger);
+        for (const location of locations) {
+            const value = nonEmptyString(rows.get(String(location.id))?.[detail.field]);
+            if (value !== undefined) detail.apply(location, value);
+        }
+    }
+}
+
+/** Adds edit_url, the junction's sort value and the parent's title, status and path to visible usages */
+export async function describeUsages(
+    entries: readonly VisibleUsage[],
+    schema: UsageSchema,
+    readerOf: ItemsReaderFactory,
+    logger?: Logger
+): Promise<void> {
+    for (const { location } of entries) {
         const editUrl = editUrlOf(location.collection, location.id);
         if (editUrl) location.edit_url = editUrl;
-        const group = byCollection.get(location.collection);
-        if (group) group.push(location);
-        else byCollection.set(location.collection, [location]);
     }
-    await Promise.all([...byCollection].map(([collection, group]) => describeCollection(collection, group, schema, readerOf, logger)));
+    const byCollection = groupBy(entries.map((entry) => entry.location), (location) => location.collection);
+    await Promise.all([
+        addSortValues(entries, readerOf, logger),
+        ...[...byCollection].map(([collection, locations]) => addParentDetails(collection, locations, schema, readerOf, logger))
+    ]);
 }

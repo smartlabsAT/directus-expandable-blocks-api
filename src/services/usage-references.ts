@@ -15,9 +15,14 @@
  * Fields of C itself are no usages of C: a junction whose other relation shows no field on its parent (an a2o,
  * or a relation without `one_field`) belongs to C's own M2A, M2M, translations or tags field.
  *
+ * System collections are never searched: a relation whose collection (the referencing or junction collection)
+ * or parent collection is a `directus_*` collection is left out - its rows (sessions, shares, ...) can carry
+ * secrets as keys - and a system collection has no usage at all.
+ *
  * Mirrors the relation model of expandable-blocks 1.4.0 (src/services/usage-relations.ts).
  */
 import type { Relation, RelationMeta } from '@directus/types';
+import { hasColumn, isSystemCollection } from '../utils/schema-helpers';
 
 /** The parts of a Directus relation the usage search reads */
 export type UsageRelation = Pick<Relation, 'collection' | 'field' | 'related_collection'> & {
@@ -75,10 +80,9 @@ function holdsCollection(relation: UsageRelation, collection: string): boolean {
     return !!relation.meta?.one_collection_field;
 }
 
-/** A field the schema knows as a database column of the collection (no alias) */
-function hasColumn(schema: UsageSchema, collection: string, field: string | null | undefined): field is string {
-    const definition = field ? schema.collections[collection]?.fields[field] : undefined;
-    return !!definition && definition.alias !== true;
+/** A stable name of a relation, e.g. for logging it once */
+export function relationName(relation: UsageRelation): string {
+    return `${relation.collection}.${relation.field}`;
 }
 
 /**
@@ -102,7 +106,7 @@ function shownAt(
     const sortField = other.meta?.sort_field;
     return {
         parent: { collection: other.related_collection, keyField: other.field, field },
-        sortField: hasColumn(schema, relation.collection, sortField) ? sortField : null
+        sortField: hasColumn(schema.collections[relation.collection], sortField) ? sortField : null
     };
 }
 
@@ -110,10 +114,11 @@ function shownAt(
 export function findUsageReferences(schema: UsageSchema, collection: string): UsageReferences {
     const references: UsageReference[] = [];
     const unresolved: UsageRelation[] = [];
+    if (isSystemCollection(collection)) return { references, unresolved };
     for (const relation of schema.relations) {
-        if (!holdsCollection(relation, collection)) continue;
+        if (isSystemCollection(relation.collection) || !holdsCollection(relation, collection)) continue;
         const shown = shownAt(schema, relation);
-        if (!shown) continue;
+        if (!shown || isSystemCollection(shown.parent.collection)) continue;
         const primaryKeyField = schema.collections[relation.collection]?.primary;
         if (!primaryKeyField) {
             unresolved.push(relation);

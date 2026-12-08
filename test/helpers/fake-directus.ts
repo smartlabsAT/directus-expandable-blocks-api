@@ -73,9 +73,14 @@ export interface RecordedQuery {
 
 /**
  * A knex stand-in for `select(columns).from(table).where(...).whereIn(...)`. Values are compared strictly, so
- * a string key does not match an integer column. Queries on `failingTables` reject.
+ * a string key does not match an integer column. Queries on `failingTables`, and queries `failsWhen` accepts,
+ * reject.
  */
-export function createFakeKnex(tables: Record<string, Row[]>, failingTables: string[] = []) {
+export function createFakeKnex(
+    tables: Record<string, Row[]>,
+    failingTables: string[] = [],
+    failsWhen: (query: RecordedQuery) => boolean = () => false
+) {
     const queries: RecordedQuery[] = [];
     const select = vi.fn((columns: string[]) => {
         const query: RecordedQuery = { table: '', columns: [...columns], where: [], whereIn: [] };
@@ -94,7 +99,7 @@ export function createFakeKnex(tables: Record<string, Row[]>, failingTables: str
                 return builder;
             },
             then<T>(resolve: (rows: Row[]) => T, reject: (error: unknown) => T) {
-                if (failingTables.includes(query.table)) {
+                if (failingTables.includes(query.table) || failsWhen(query)) {
                     return Promise.reject(new Error(`relation "${query.table}" is broken`)).then(resolve, reject);
                 }
                 const rows = (tables[query.table] ?? [])
@@ -117,7 +122,7 @@ export class FakeForbiddenError extends Error {
     }
 }
 
-/** What the current user may read */
+/** What the current user may read (an admin reads everything) */
 export interface FakePermissions {
     /** Collections the user cannot read at all (readMany throws 403) */
     forbiddenCollections?: string[];
@@ -125,6 +130,8 @@ export interface FakePermissions {
     hiddenKeys?: Record<string, Array<string | number>>;
     /** Fields the user cannot read, per collection (requesting one explicitly throws 403, `*` leaves it out) */
     hiddenFields?: Record<string, string[]>;
+    /** Collections whose reads fail with an error other than 403 */
+    failingCollections?: string[];
 }
 
 /**
@@ -133,16 +140,18 @@ export interface FakePermissions {
  */
 export function createFakeItemsServices(schema: FakeSchema, tables: Record<string, Row[]>, permissions: FakePermissions = {}) {
     const calls: Array<{ collection: string; accountability: unknown; keys: unknown[]; query: { fields?: string[] } }> = [];
-    const getItemsService = vi.fn((name: string, context?: { accountability?: unknown }) => ({
+    const getItemsService = vi.fn((name: string, context?: { accountability?: { admin?: boolean } | null }) => ({
         readMany: vi.fn(async (keys: Array<string | number>, query: { fields?: string[] } = {}) => {
             calls.push({ collection: name, accountability: context?.accountability, keys: [...keys], query });
-            if (permissions.forbiddenCollections?.includes(name)) throw new FakeForbiddenError();
+            if (permissions.failingCollections?.includes(name)) throw new Error(`reading ${name} failed`);
+            const admin = context?.accountability?.admin === true;
+            if (!admin && permissions.forbiddenCollections?.includes(name)) throw new FakeForbiddenError();
             const definition = schema.collections[name];
             if (!definition) throw new FakeForbiddenError();
-            const hiddenFields = permissions.hiddenFields?.[name] ?? [];
+            const hiddenFields = admin ? [] : permissions.hiddenFields?.[name] ?? [];
             const requested = query.fields ?? ['*'];
             if (requested.some((field) => hiddenFields.includes(field))) throw new FakeForbiddenError();
-            const hiddenKeys = (permissions.hiddenKeys?.[name] ?? []).map(String);
+            const hiddenKeys = (admin ? [] : permissions.hiddenKeys?.[name] ?? []).map(String);
             const wanted = keys.map(String);
             const fields = requested.includes('*')
                 ? Object.keys(definition.fields).filter((field) => !definition.fields[field]!.alias && !hiddenFields.includes(field))

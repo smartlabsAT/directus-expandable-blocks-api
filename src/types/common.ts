@@ -5,7 +5,7 @@ export interface ApiResponse<T> {
     meta?: Record<string, any>;
 }
 
-/** A place where an item is used: the parent item and its field that holds the item */
+/** A place where an item is used that the user can read: the parent item and its field that holds the item */
 export interface UsageLocation {
     /** Primary key of the parent item */
     id: PrimaryKey;
@@ -27,13 +27,24 @@ export interface UsageLocation {
     junction_id?: PrimaryKey;
     /** No longer filled (it was specific to the `expandable_expandable` junction); kept for compatibility */
     area?: string;
-    /** true when the user cannot read the parent item: it has no title, status or path */
-    restricted?: boolean;
 }
 
+/**
+ * A place where an item is used that the user cannot read (the parent, the junction row or the referencing
+ * field): counted, but nothing about it is shown - no collection, key, field or value
+ */
+export interface RestrictedUsageLocation {
+    restricted: true;
+}
+
+/** An entry of `usage_locations` */
+export type ItemUsageLocation = UsageLocation | RestrictedUsageLocation;
+
 export interface UsageSummary {
-    /** Number of usage locations */
+    /** Number of usage locations, restricted ones included */
     total_count: number;
+    /** Number of usage locations the user cannot read (`{ restricted: true }`) */
+    restricted_count: number;
     by_collection: Record<string, number>;
     by_status: Record<string, number>;
     by_field?: Record<string, number>;
@@ -45,6 +56,6 @@ export interface UsageSummary {
 
 export interface ItemWithUsage {
     [key: string]: any;
-    usage_locations: UsageLocation[];
+    usage_locations: ItemUsageLocation[];
     usage_summary: UsageSummary;
 }

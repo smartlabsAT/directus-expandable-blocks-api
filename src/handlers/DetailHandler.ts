@@ -5,12 +5,14 @@ import type {
     ItemsService,
     Logger
 } from '../types/directus-api';
-import type { ItemWithUsage, UsageLocation, UsageSummary } from '../types/common';
+import type { ItemUsageLocation, ItemWithUsage, RestrictedUsageLocation, UsageLocation, UsageSummary } from '../types/common';
 import type { ServiceFactory } from '../factories/ServiceFactory';
 import type { UsageSchema } from '../services/usage-references';
-import { findUsageLocations } from '../services/usage-locations';
-import { describeParents } from '../services/parent-details';
+import { findUsages, type FoundUsage } from '../services/usage-locations';
+import { findVisibleUsages } from '../services/usage-visibility';
+import { describeUsages, type VisibleUsage } from '../services/parent-details';
 import { errorStatus, ForbiddenRequestError } from '../utils/errors';
+import { chunked, hasKey, isSystemCollection } from '../utils/schema-helpers';
 
 const BAD_REQUEST_STATUS = 400;
 const INTERNAL_ERROR_STATUS = 500;
@@ -21,21 +23,25 @@ const FIELD_SEPARATOR = ',';
 /** Separates the levels of a nested field (not supported: only fields of the items themselves are read) */
 const NESTED_FIELD_SEPARATOR = '.';
 
-/** A list of primary keys: strings and finite numbers (0 included) */
+/** A list of primary keys: non-empty strings and finite numbers (0 included) */
 function isKeyList(value: unknown): value is PrimaryKey[] {
-    return Array.isArray(value) && value.every((key) =>
-        typeof key === 'string' || (typeof key === 'number' && Number.isFinite(key)));
+    return Array.isArray(value) && value.every(hasKey);
 }
 
-const hasKey = (value: unknown): value is PrimaryKey =>
-    (typeof value === 'string' && value !== '') || (typeof value === 'number' && Number.isFinite(value));
+/** What the user sees of a usage they cannot read: that it exists */
+const RESTRICTED_LOCATION: Readonly<RestrictedUsageLocation> = Object.freeze({ restricted: true });
+
+function isRestricted(location: ItemUsageLocation): location is RestrictedUsageLocation {
+    return 'restricted' in location && location.restricted === true;
+}
 
 /**
  * Handler for retrieving item details with usage tracking across the relations of the schema.
  * This is the core functionality that the native Directus API cannot provide.
  *
- * The items are read with the user's permissions. Their usage is counted completely (see usage-locations.ts);
- * titles and other values of the places that use them are only shown when the user can read them.
+ * Only signed-in users are served, and never for a system collection. The items are read with the user's
+ * permissions. Their usage is counted completely (usage-locations.ts); a usage is only described when the user
+ * can read every part of it (usage-visibility.ts), otherwise it is shown as `{ restricted: true }`.
  */
 export class DetailHandler {
     constructor(private serviceFactory: ServiceFactory, private logger?: Logger) {}
@@ -89,9 +95,11 @@ export class DetailHandler {
         fields: string | string[] | undefined,
         req: DirectusRequest
     ): Promise<ItemWithUsage[]> {
-        // Without accountability ItemsService reads with full access - never do that for a request
+        // Directus gives every request an accountability (public role: user null); only users are served
         const accountability = req.accountability;
-        if (!accountability) throw new ForbiddenRequestError();
+        if (!accountability?.user) throw new ForbiddenRequestError();
+        // System collections hold secrets (sessions, shares, ...): never through the companion
+        if (isSystemCollection(collection)) throw new ForbiddenRequestError();
 
         const schema: UsageSchema | null = req.schema ?? await this.serviceFactory.loadSchema();
         if (!schema) throw new Error('Directus schema is not available');
@@ -101,7 +109,9 @@ export class DetailHandler {
 
         const serviceOf = (name: string): ItemsService =>
             this.serviceFactory.getItemsService(name, { accountability, schema });
-        const rows: Item[] = await serviceOf(collection).readMany(ids, { fields: this.itemFields(fields, primaryKeyField) });
+        const itemFields = this.itemFields(fields, primaryKeyField);
+        const rows: Item[] = [];
+        for (const chunk of chunked(ids)) rows.push(...await serviceOf(collection).readMany(chunk, { fields: itemFields }));
         const items = rows.filter((row) => {
             if (hasKey(row[primaryKeyField])) return true;
             this.logger?.warn({ collection, primaryKeyField }, 'DetailHandler: skipping an item without primary key');
@@ -109,17 +119,44 @@ export class DetailHandler {
         });
 
         const keys = items.map((item) => item[primaryKeyField] as PrimaryKey);
-        const usage = await findUsageLocations(this.serviceFactory.getDatabase(), schema, collection, keys, this.logger);
-        await describeParents([...usage.locations.values()].flat(), schema, serviceOf, this.logger);
+        const { usages, failed } = await findUsages(this.serviceFactory.getDatabase(), schema, collection, keys, this.logger);
+        const visible = accountability.admin === true
+            ? new Set(usages)
+            : await findVisibleUsages(usages, { schema, collection, readerOf: serviceOf, logger: this.logger });
+        const locations = this.locationsOf(usages, visible);
+        await describeUsages(locations.visible, schema, serviceOf, this.logger);
 
         return items.map((item) => {
-            const usageLocations = usage.locations.get(String(item[primaryKeyField])) ?? [];
+            const usageLocations = locations.byItem.get(String(item[primaryKeyField])) ?? [];
             return {
                 ...item,
                 usage_locations: usageLocations,
-                usage_summary: this.buildUsageSummary(usageLocations, usage.failed)
+                usage_summary: this.buildUsageSummary(usageLocations, failed)
             };
         });
+    }
+
+    /** The location of every usage, per item key: described when visible, else anonymized */
+    private locationsOf(usages: readonly FoundUsage[], visible: ReadonlySet<FoundUsage>): {
+        byItem: Map<string, ItemUsageLocation[]>;
+        visible: VisibleUsage[];
+    } {
+        const byItem = new Map<string, ItemUsageLocation[]>();
+        const described: VisibleUsage[] = [];
+        for (const usage of usages) {
+            let location: ItemUsageLocation = RESTRICTED_LOCATION;
+            if (visible.has(usage)) {
+                const { parent } = usage.reference;
+                const shown: UsageLocation = { collection: parent.collection, id: usage.parentKey, field: parent.field };
+                if (parent.keyField) shown.junction_id = usage.rowKey;
+                described.push({ usage, location: shown });
+                location = shown;
+            }
+            const list = byItem.get(usage.itemKey);
+            if (list) list.push(location);
+            else byItem.set(usage.itemKey, [location]);
+        }
+        return { byItem, visible: described };
     }
 
     /** Fields to read: the requested fields of the items themselves, always with the primary key */
@@ -151,15 +188,22 @@ export class DetailHandler {
     }
 
     /**
-     * Build usage summary statistics. An incomplete usage (a failed query) may not be taken for "not used":
-     * it is marked with error and can_delete false.
+     * Build usage summary statistics. Restricted locations are counted, but not by collection, status or field.
+     * An incomplete usage (a failed query) may not be taken for "not used": it is marked with error and
+     * can_delete false.
      */
-    private buildUsageSummary(usageLocations: UsageLocation[], failed = false): UsageSummary {
+    private buildUsageSummary(usageLocations: ItemUsageLocation[], failed = false): UsageSummary {
         const byCollection: Record<string, number> = {};
         const byStatus: Record<string, number> = {};
         const byField: Record<string, number> = {};
+        let restrictedCount = 0;
 
         for (const location of usageLocations) {
+            if (isRestricted(location)) {
+                restrictedCount++;
+                continue;
+            }
+
             // Count by collection
             byCollection[location.collection] = (byCollection[location.collection] || 0) + 1;
 
@@ -176,6 +220,7 @@ export class DetailHandler {
 
         return {
             total_count: usageLocations.length,
+            restricted_count: restrictedCount,
             by_collection: byCollection,
             by_status: byStatus,
             by_field: byField,
