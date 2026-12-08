@@ -4,7 +4,7 @@
  * accountability - every part of it:
  * - the row that holds the item's key, including the fields that hold it: the junction row with its item (and
  *   collection) field and its parent field, or the referencing item with its M2O field
- * - for a junction, the parent item as well
+ * - for a junction, the parent item with the alias field that shows the item (its M2A / M2M field)
  * The values read must still name the item and the parent (a field the user may not read in this row comes
  * back empty). Anything that cannot be read, or whose check fails, is not visible: the caller anonymizes it.
  * An admin reads everything.
@@ -62,16 +62,23 @@ async function readableRows(usages: readonly FoundUsage[], context: VisibilityCo
     return readable;
 }
 
-/** The keys of the parents (of junction usages) the user can read, per parent collection */
-async function readableParents(usages: readonly FoundUsage[], context: VisibilityContext): Promise<Map<string, Set<string>>> {
-    const readable = new Map<string, Set<string>>();
+/**
+ * The keys of the parents (of junction usages) the user can read with the alias field that shows the item, per
+ * reference. A field the user may not read in a row comes back empty.
+ */
+async function readableParents(usages: readonly FoundUsage[], context: VisibilityContext): Promise<Map<UsageReference, Set<string>>> {
+    const readable = new Map<UsageReference, Set<string>>();
     const junctionUsages = usages.filter((usage) => usage.reference.parent.keyField);
-    await Promise.all([...groupBy(junctionUsages, (usage) => usage.reference.parent.collection)].map(async ([parentCollection, group]) => {
+    await Promise.all([...groupBy(junctionUsages, (usage) => usage.reference)].map(async ([reference, group]) => {
+        const { collection: parentCollection, field } = reference.parent;
         const primaryKeyField = context.schema.collections[parentCollection]?.primary;
         if (!primaryKeyField) return;
         const keys: PrimaryKey[] = group.map((usage) => usage.parentKey);
-        const rows = await readRowsByKey(context.readerOf(parentCollection), parentCollection, primaryKeyField, keys, [primaryKeyField], context.logger);
-        readable.set(parentCollection, new Set(rows.keys()));
+        const rows = await readRowsByKey(
+            context.readerOf(parentCollection), parentCollection, primaryKeyField, keys, [primaryKeyField, field], context.logger
+        );
+        const shown = [...rows].filter(([, row]) => row[field] !== null && row[field] !== undefined).map(([key]) => key);
+        readable.set(reference, new Set(shown));
     }));
     return readable;
 }
@@ -81,8 +88,7 @@ export async function findVisibleUsages(usages: readonly FoundUsage[], context: 
     const [rows, parents] = await Promise.all([readableRows(usages, context), readableParents(usages, context)]);
     const visible = new Set<FoundUsage>();
     for (const usage of rows) {
-        const { parent } = usage.reference;
-        if (!parent.keyField || parents.get(parent.collection)?.has(String(usage.parentKey))) visible.add(usage);
+        if (!usage.reference.parent.keyField || parents.get(usage.reference)?.has(String(usage.parentKey))) visible.add(usage);
     }
     return visible;
 }

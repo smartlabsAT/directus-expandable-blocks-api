@@ -1,7 +1,8 @@
 /**
  * Finds where items are used: reads the rows of every usage reference of their collection (see
  * usage-references.ts) straight from the database, in chunks of keys, so the count is complete whatever the
- * user may read. What the user may see of each usage is decided afterwards (usage-visibility.ts).
+ * user may read. What the user may see of each usage is decided afterwards (usage-visibility.ts); a usage
+ * through a system collection is only counted (`hidden`), from the item's key alone.
  *
  * Fail closed: a query that fails, or a relation that can reference the collection but cannot be read (its
  * collection is missing in the schema), marks the result as failed - the usage is then incomplete and must never
@@ -29,6 +30,8 @@ export interface FoundUsage {
 /** The usage of items */
 export interface UsageSearchResult {
     usages: FoundUsage[];
+    /** Number of usages through system collections per item key (as string): shown as restricted only */
+    hidden: Map<string, number>;
     /** true when a usage query failed or a relation could not be read: the usage is incomplete */
     failed: boolean;
 }
@@ -48,10 +51,13 @@ function reportUnresolved(schema: UsageSchema, relation: UsageRelation, logger?:
     );
 }
 
-/** Columns a reference needs from its rows (only keys: every value shown is read with the user's permissions) */
+/**
+ * Columns a reference needs from its rows - only keys: every value shown is read with the user's permissions.
+ * A count-only reference (system collection) does not even read the row's own key.
+ */
 function usageColumns(reference: UsageReference): string[] {
     return [...new Set([
-        reference.primaryKeyField,
+        ...(reference.countOnly ? [] : [reference.primaryKeyField]),
         reference.itemField,
         ...(reference.collectionField ? [reference.collectionField] : []),
         ...(reference.parent.keyField ? [reference.parent.keyField] : [])
@@ -77,6 +83,14 @@ function usageOf(reference: UsageReference, row: Row): FoundUsage | null {
     return { reference, itemKey: String(itemKey), rowKey, parentKey };
 }
 
+/** The item a row of a count-only reference uses; null for a row without item or parent */
+function hiddenItemOf(reference: UsageReference, row: Row): string | null {
+    const itemKey = row[reference.itemField];
+    if (!hasKey(itemKey)) return null;
+    if (reference.parent.keyField && !hasKey(row[reference.parent.keyField])) return null;
+    return String(itemKey);
+}
+
 /** Every row that uses one of the items of a collection with the given keys */
 export async function findUsages(
     database: Knex,
@@ -85,7 +99,7 @@ export async function findUsages(
     keys: readonly PrimaryKey[],
     logger?: Logger
 ): Promise<UsageSearchResult> {
-    if (keys.length === 0) return { usages: [], failed: false };
+    if (keys.length === 0) return { usages: [], hidden: new Map(), failed: false };
 
     const { references, unresolved } = findUsageReferences(schema, collection);
     let failed = unresolved.length > 0;
@@ -109,11 +123,17 @@ export async function findUsages(
     }));
 
     const usages: FoundUsage[] = [];
+    const hidden = new Map<string, number>();
     references.forEach((reference, index) => {
         for (const row of rowsPerReference[index] ?? []) {
+            if (reference.countOnly) {
+                const itemKey = hiddenItemOf(reference, row);
+                if (itemKey !== null) hidden.set(itemKey, (hidden.get(itemKey) ?? 0) + 1);
+                continue;
+            }
             const usage = usageOf(reference, row);
             if (usage) usages.push(usage);
         }
     });
-    return { usages, failed };
+    return { usages, hidden, failed };
 }

@@ -12,7 +12,7 @@ import {
     type RecordedQuery,
     type Row
 } from './helpers/fake-directus';
-import { MAX_KEYS_PER_QUERY } from '../src/utils/schema-helpers';
+import { MAX_IDS_PER_REQUEST, MAX_KEYS_PER_QUERY } from '../src/utils/schema-helpers';
 
 const ACCOUNTABILITY = { user: 'user-1', role: 'role-1', admin: false, app: true };
 const ADMIN_ACCOUNTABILITY = { user: 'admin-1', role: 'admin-role', admin: true, app: true };
@@ -129,6 +129,9 @@ function setup({ schema = createSchema(), tables = createTables(), failingTables
     return { run, response, logger, knex, items, schema, tables };
 }
 
+/** What a usage the user cannot read is listed as */
+const RESTRICTED_LOCATION = { restricted: true, title: 'Restricted usage' };
+
 /** The item of a response with the given key */
 function itemOf(result: any, key: string | number, primaryKey = 'id') {
     return result.data.find((item: any) => item[primaryKey] === key);
@@ -150,6 +153,31 @@ describe('DetailHandler', () => {
                 expect(response.status).toHaveBeenCalledWith(400);
                 expect(result).toEqual({ error: 'Invalid ids parameter' });
             }
+        });
+
+        it('refuses an empty id list before looking at the collection', async () => {
+            for (const collectionName of ['block_text', 'no_such_collection']) {
+                const { run, response, items } = setup();
+                const result = await run(collectionName, { ids: [] });
+                expect(response.status).toHaveBeenCalledWith(400);
+                expect(result).toEqual({ error: 'ids must not be empty' });
+                expect(items.getItemsService).not.toHaveBeenCalled();
+            }
+        });
+
+        it('refuses more ids than one request may carry', async () => {
+            const { run, response, items } = setup();
+            const result = await run('block_text', { ids: Array.from({ length: MAX_IDS_PER_REQUEST + 1 }, (_, index) => index + 1) });
+            expect(response.status).toHaveBeenCalledWith(400);
+            expect(result).toEqual({ error: `At most ${MAX_IDS_PER_REQUEST} ids per request` });
+            expect(items.getItemsService).not.toHaveBeenCalled();
+        });
+
+        it('reads duplicate ids once', async () => {
+            const { run, items } = setup();
+            const result = await run('block_text', { ids: [1, 1, '1', 2] });
+            expect(items.calls[0]!.keys).toHaveLength(2);
+            expect(result.data.map((item: any) => item.id)).toEqual([1, 2]);
         });
 
         it('requires the collection parameter', async () => {
@@ -237,16 +265,19 @@ describe('DetailHandler', () => {
             expect(logger.error).not.toHaveBeenCalled();
         });
 
-        it('answers 500 when loading the items fails otherwise', async () => {
-            const { run, response, items } = setup();
+        it('answers 500 with a generic message, never the database error', async () => {
+            const { run, response, items, logger } = setup();
+            const databaseError = new Error("select \"id\" from \"block_text\" where \"owner\" = 'secret-filter-value' - timeout");
             items.getItemsService.mockImplementationOnce(() => ({
                 readMany: async () => {
-                    throw new Error('Database connection failed');
+                    throw databaseError;
                 }
             }) as any);
             const result = await run('block_text', { ids: [1] });
             expect(response.status).toHaveBeenCalledWith(500);
-            expect(result).toEqual({ error: 'Failed to load items', details: 'Database connection failed' });
+            expect(result).toEqual({ error: 'An unexpected error occurred' });
+            expect(JSON.stringify(result)).not.toContain('secret-filter-value');
+            expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({ err: databaseError, collection: 'block_text' }), expect.any(String));
         });
     });
 
@@ -323,7 +354,7 @@ describe('DetailHandler', () => {
             const pagesReads = items.calls.filter((call) => call.collection === 'pages');
             expect(pagesReads.every((call) => call.accountability === ACCOUNTABILITY)).toBe(true);
             // Readability of the parent, then every detail in a selection of its own
-            expect(pagesReads.map((call) => call.query.fields)).toEqual([['id'], ['id', 'title'], ['id', 'status'], ['id', 'slug']]);
+            expect(pagesReads.map((call) => call.query.fields)).toEqual([['id', 'blocks'], ['id', 'title'], ['id', 'status'], ['id', 'slug']]);
         });
 
         it('keeps the title when the status field is not readable', async () => {
@@ -334,30 +365,43 @@ describe('DetailHandler', () => {
             expect(page).not.toHaveProperty('status');
         });
 
-        it('never reads relations of system collections', async () => {
+        it('counts usages through system collections as restricted, from keys only', async () => {
             const schema = createSchema();
-            schema.collections.directus_users = collection('id', ['email'], ['texts']);
-            schema.collections.directus_presets = collection('id', ['text_id']);
+            schema.collections.directus_users = collection('id', ['email', 'favorite_text'], ['texts']);
             schema.collections.block_text_owners = collection('id', ['block_text_id', 'directus_users_id']);
             schema.relations.push(
-                relation('directus_presets', 'text_id', 'block_text'),
+                relation('directus_users', 'favorite_text', 'block_text'),
                 relation('block_text_owners', 'block_text_id', 'block_text', { junction_field: 'directus_users_id' }),
                 relation('block_text_owners', 'directus_users_id', 'directus_users', { one_field: 'texts', junction_field: 'block_text_id' })
             );
             const tables = {
                 ...createTables(),
-                directus_users: [{ id: 'u-1', email: 'a@b.c' }],
-                directus_presets: [{ id: 900, text_id: 1 }],
-                block_text_owners: [{ id: 910, block_text_id: 1, directus_users_id: 'u-1' }]
+                directus_users: [{ id: 'u-secret', email: 'a@b.c', favorite_text: 1 }],
+                block_text_owners: [{ id: 910, block_text_id: 1, directus_users_id: 'u-secret' }, { id: 911, block_text_id: 1, directus_users_id: null }]
             };
-            const { run, knex, items } = setup({ schema, tables, permissions: {} });
+            const { run, knex, items } = setup({ schema, tables });
             const result = await run('block_text', { ids: [1] }, { accountability: ADMIN_ACCOUNTABILITY });
+            const item = itemOf(result, 1);
 
-            expect(knex.queries.map((query) => query.table)).not.toContain('directus_presets');
-            expect(knex.queries.map((query) => query.table)).not.toContain('block_text_owners');
+            expect(knex.queries.find((query) => query.table === 'directus_users')!.columns).toEqual(['favorite_text']);
+            expect(knex.queries.find((query) => query.table === 'block_text_owners')!.columns).toEqual(['block_text_id', 'directus_users_id']);
             expect(items.calls.map((call) => call.collection)).not.toContain('directus_users');
-            expect(itemOf(result, 1).usage_summary.total_count).toBe(4);
+            expect(items.calls.map((call) => call.collection)).not.toContain('block_text_owners');
+            expect(item.usage_summary).toMatchObject({ total_count: 6, restricted_count: 2 });
+            expect(item.usage_locations.slice(-2)).toEqual([RESTRICTED_LOCATION, RESTRICTED_LOCATION]);
+            expect(JSON.stringify(result)).not.toContain('u-secret');
             expect(JSON.stringify(result)).not.toContain('directus_');
+        });
+
+        it('lists restricted usages after all visible ones', async () => {
+            const { run } = setup({ permissions: { forbiddenCollections: ['articles'] } });
+            const result = await run('block_text', { ids: [1] });
+            expect(itemOf(result, 1).usage_locations).toEqual([
+                expect.objectContaining({ collection: 'pages' }),
+                expect.objectContaining({ collection: 'sidebars' }),
+                expect.objectContaining({ collection: 'teasers' }),
+                RESTRICTED_LOCATION
+            ]);
         });
 
         it('reports items without usage as not used', async () => {
@@ -509,7 +553,7 @@ describe('DetailHandler', () => {
 
     describe('permissions on usages', () => {
         // Fixed and generic: nothing derived from data; interfaces up to 1.3.6 show the title instead of `collection #id`
-        const RESTRICTED = { restricted: true, title: 'Restricted usage' };
+        const RESTRICTED = RESTRICTED_LOCATION;
 
         function locationsOf(result: any, key: number) {
             return itemOf(result, key).usage_locations;
@@ -550,6 +594,16 @@ describe('DetailHandler', () => {
 
             expect(locations.filter((location: any) => location.restricted)).toEqual([RESTRICTED, RESTRICTED]);
             expect(locations.map((location: any) => location.collection).filter(Boolean).sort()).toEqual(['articles', 'sidebars']);
+        });
+
+        it("anonymizes a usage whose parent field (the parent's M2A / M2M alias) the user cannot read", async () => {
+            const { run } = setup({ permissions: { hiddenFields: { pages: ['blocks'] } } });
+            const result = await run('block_text', { ids: [1] });
+            const locations = locationsOf(result, 1);
+
+            expect(locations.some((location: any) => location.collection === 'pages')).toBe(false);
+            expect(locations.at(-1)).toEqual(RESTRICTED);
+            expect(itemOf(result, 1).usage_summary.restricted_count).toBe(1);
         });
 
         it('anonymizes a usage through a junction collection the user cannot read', async () => {

@@ -11,11 +11,10 @@ import type { UsageSchema } from '../services/usage-references';
 import { findUsages, type FoundUsage } from '../services/usage-locations';
 import { findVisibleUsages } from '../services/usage-visibility';
 import { describeUsages, type VisibleUsage } from '../services/parent-details';
-import { errorStatus, ForbiddenRequestError } from '../utils/errors';
-import { chunked, hasKey, isSystemCollection } from '../utils/schema-helpers';
+import { errorStatus, ForbiddenRequestError, GENERIC_ERROR_MESSAGE, INTERNAL_ERROR_STATUS } from '../utils/errors';
+import { chunked, hasKey, isSystemCollection, MAX_IDS_PER_REQUEST, uniqueKeys } from '../utils/schema-helpers';
 
 const BAD_REQUEST_STATUS = 400;
-const INTERNAL_ERROR_STATUS = 500;
 /** Field selection that reads every field the user may read */
 const ALL_FIELDS = '*';
 /** Separates the names of a field selection given as a string */
@@ -59,6 +58,17 @@ export class DetailHandler {
             return;
         }
 
+        // Answered the same for every collection, before anything about it is looked at
+        if (ids.length === 0) {
+            res.status(BAD_REQUEST_STATUS).json({ error: 'ids must not be empty' });
+            return;
+        }
+
+        if (ids.length > MAX_IDS_PER_REQUEST) {
+            res.status(BAD_REQUEST_STATUS).json({ error: `At most ${MAX_IDS_PER_REQUEST} ids per request` });
+            return;
+        }
+
         if (!collection) {
             res.status(BAD_REQUEST_STATUS).json({ error: 'Collection parameter is required' });
             return;
@@ -79,8 +89,13 @@ export class DetailHandler {
         } catch (error) {
             const status = errorStatus(error) ?? INTERNAL_ERROR_STATUS;
             const context = { err: error, collection };
-            if (status < INTERNAL_ERROR_STATUS) this.logger?.warn(context, 'DetailHandler: request refused');
-            else this.logger?.error(context, 'DetailHandler: failed to load items');
+            if (status >= INTERNAL_ERROR_STATUS) {
+                // The message of a server error stays in the log: a database error carries SQL and bindings
+                this.logger?.error(context, 'DetailHandler: failed to load items');
+                res.status(status).json({ error: GENERIC_ERROR_MESSAGE });
+                return;
+            }
+            this.logger?.warn(context, 'DetailHandler: request refused');
             res.status(status).json({
                 error: 'Failed to load items',
                 details: error instanceof Error ? error.message : 'Unknown error'
@@ -108,13 +123,12 @@ export class DetailHandler {
         if (!schema) throw new Error('Directus schema is not available');
         const primaryKeyField = schema.collections[collection]?.primary;
         if (!primaryKeyField) throw new ForbiddenRequestError();
-        if (ids.length === 0) return [];
 
         const serviceOf = (name: string): ItemsService =>
             this.serviceFactory.getItemsService(name, { accountability, schema });
         const itemFields = this.itemFields(fields, primaryKeyField);
         const rows: Item[] = [];
-        for (const chunk of chunked(ids)) rows.push(...await serviceOf(collection).readMany(chunk, { fields: itemFields }));
+        for (const chunk of chunked(uniqueKeys(ids))) rows.push(...await serviceOf(collection).readMany(chunk, { fields: itemFields }));
         const items = rows.filter((row) => {
             if (hasKey(row[primaryKeyField])) return true;
             this.logger?.warn({ collection, primaryKeyField }, 'DetailHandler: skipping an item without primary key');
@@ -122,11 +136,11 @@ export class DetailHandler {
         });
 
         const keys = items.map((item) => item[primaryKeyField] as PrimaryKey);
-        const { usages, failed } = await findUsages(this.serviceFactory.getDatabase(), schema, collection, keys, this.logger);
+        const { usages, hidden, failed } = await findUsages(this.serviceFactory.getDatabase(), schema, collection, keys, this.logger);
         const visible = accountability.admin === true
             ? new Set(usages)
             : await findVisibleUsages(usages, { schema, collection, readerOf: serviceOf, logger: this.logger });
-        const locations = this.locationsOf(usages, visible);
+        const locations = this.locationsOf(usages, visible, hidden);
         await describeUsages(locations.visible, schema, serviceOf, this.logger);
 
         return items.map((item) => {
@@ -139,25 +153,36 @@ export class DetailHandler {
         });
     }
 
-    /** The location of every usage, per item key: described when visible, else anonymized */
-    private locationsOf(usages: readonly FoundUsage[], visible: ReadonlySet<FoundUsage>): {
+    /**
+     * The location of every usage, per item key: described when visible, else anonymized. Usages through system
+     * collections (`hidden`) are always anonymized. The restricted entries come after all visible ones, so their
+     * position does not tell which relation they belong to.
+     */
+    private locationsOf(usages: readonly FoundUsage[], visible: ReadonlySet<FoundUsage>, hidden: ReadonlyMap<string, number>): {
         byItem: Map<string, ItemUsageLocation[]>;
         visible: VisibleUsage[];
     } {
-        const byItem = new Map<string, ItemUsageLocation[]>();
+        const shownByItem = new Map<string, UsageLocation[]>();
+        const restrictedByItem = new Map<string, number>(hidden);
         const described: VisibleUsage[] = [];
         for (const usage of usages) {
-            let location: ItemUsageLocation = RESTRICTED_LOCATION;
-            if (visible.has(usage)) {
-                const { parent } = usage.reference;
-                const shown: UsageLocation = { collection: parent.collection, id: usage.parentKey, field: parent.field };
-                if (parent.keyField) shown.junction_id = usage.rowKey;
-                described.push({ usage, location: shown });
-                location = shown;
+            if (!visible.has(usage)) {
+                restrictedByItem.set(usage.itemKey, (restrictedByItem.get(usage.itemKey) ?? 0) + 1);
+                continue;
             }
-            const list = byItem.get(usage.itemKey);
+            const { parent } = usage.reference;
+            const location: UsageLocation = { collection: parent.collection, id: usage.parentKey, field: parent.field };
+            if (parent.keyField) location.junction_id = usage.rowKey;
+            described.push({ usage, location });
+            const list = shownByItem.get(usage.itemKey);
             if (list) list.push(location);
-            else byItem.set(usage.itemKey, [location]);
+            else shownByItem.set(usage.itemKey, [location]);
+        }
+
+        const byItem = new Map<string, ItemUsageLocation[]>();
+        for (const itemKey of new Set([...shownByItem.keys(), ...restrictedByItem.keys()])) {
+            const restricted = Array.from({ length: restrictedByItem.get(itemKey) ?? 0 }, () => RESTRICTED_LOCATION);
+            byItem.set(itemKey, [...(shownByItem.get(itemKey) ?? []), ...restricted]);
         }
         return { byItem, visible: described };
     }

@@ -159,7 +159,8 @@ export function createFakeItemsServices(schema: FakeSchema, tables: Record<strin
             return (tables[name] ?? [])
                 .filter((row) => wanted.includes(String(row[definition.primary])))
                 .filter((row) => !hiddenKeys.includes(String(row[definition.primary])))
-                .map((row) => Object.fromEntries(fields.map((field) => [field, row[field] ?? null])));
+                // An alias (O2M / M2A) field comes back as the list of its related keys
+                .map((row) => Object.fromEntries(fields.map((field) => [field, row[field] ?? (definition.fields[field]?.alias ? [] : null)])));
         })
     }));
     return { getItemsService, calls };

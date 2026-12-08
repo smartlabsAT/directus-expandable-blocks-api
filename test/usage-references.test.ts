@@ -27,7 +27,8 @@ describe('findUsageReferences', () => {
                 itemField: 'item',
                 collectionField: 'collection',
                 sortField: 'sort',
-                parent: { collection: 'block_columns', keyField: 'block_columns_id', field: 'items' }
+                parent: { collection: 'block_columns', keyField: 'block_columns_id', field: 'items' },
+                countOnly: false
             }],
             unresolved: []
         });

@@ -15,9 +15,9 @@
  * Fields of C itself are no usages of C: a junction whose other relation shows no field on its parent (an a2o,
  * or a relation without `one_field`) belongs to C's own M2A, M2M, translations or tags field.
  *
- * System collections are never searched: a relation whose collection (the referencing or junction collection)
- * or parent collection is a `directus_*` collection is left out - its rows (sessions, shares, ...) can carry
- * secrets as keys - and a system collection has no usage at all.
+ * System collections are never described: a usage through a relation whose collection (the referencing or
+ * junction collection) or parent collection is a `directus_*` collection is only counted (`countOnly`) - its
+ * rows (sessions, shares, ...) can carry secrets as keys. A system collection itself is never searched.
  *
  * Mirrors the relation model of expandable-blocks 1.4.0 (src/services/usage-relations.ts).
  */
@@ -65,6 +65,11 @@ export interface UsageReference {
     sortField: string | null;
     /** Where its rows are shown */
     parent: UsageParent;
+    /**
+     * A usage through a system collection: its rows are only counted (keys of the item, never a row's own key or
+     * any value) and always shown as restricted
+     */
+    countOnly: boolean;
 }
 
 /** The usage references of a collection, and the relations that point at it but cannot be read */
@@ -116,9 +121,9 @@ export function findUsageReferences(schema: UsageSchema, collection: string): Us
     const unresolved: UsageRelation[] = [];
     if (isSystemCollection(collection)) return { references, unresolved };
     for (const relation of schema.relations) {
-        if (isSystemCollection(relation.collection) || !holdsCollection(relation, collection)) continue;
+        if (!holdsCollection(relation, collection)) continue;
         const shown = shownAt(schema, relation);
-        if (!shown || isSystemCollection(shown.parent.collection)) continue;
+        if (!shown) continue;
         const primaryKeyField = schema.collections[relation.collection]?.primary;
         if (!primaryKeyField) {
             unresolved.push(relation);
@@ -130,7 +135,8 @@ export function findUsageReferences(schema: UsageSchema, collection: string): Us
             itemField: relation.field,
             collectionField: relation.related_collection ? null : relation.meta?.one_collection_field ?? null,
             sortField: shown.sortField,
-            parent: shown.parent
+            parent: shown.parent,
+            countOnly: isSystemCollection(relation.collection) || isSystemCollection(shown.parent.collection)
         });
     }
     return { references, unresolved };

@@ -9,6 +9,9 @@ export const SYSTEM_COLLECTION_PREFIX = 'directus_';
 /** Most keys one query or one ItemsService read is given (keeps the bind parameters of a query bounded) */
 export const MAX_KEYS_PER_QUERY = 500;
 
+/** Most ids one detail request may carry */
+export const MAX_IDS_PER_REQUEST = 1000;
+
 /** A Directus system collection: never requested through the companion and never searched for usage */
 export function isSystemCollection(collection: string): boolean {
     return collection.startsWith(SYSTEM_COLLECTION_PREFIX);
